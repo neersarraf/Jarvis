@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Jarvis Voice Assistant</string>
+    <string name="recognition_service_label">Jarvis Speech Recognition</string>
+    <string name="notification_listener_label">Jarvis Inbox Reader</string>
+    <string name="accessibility_service_label">Jarvis WhatsApp Helper</string>
+    <string name="accessibility_service_desc">Optional helper that lets Jarvis confirm and send WhatsApp voice replies when explicitly requested by the owner.</string>
+</resources>

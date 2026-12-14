@@ -1016,7 +1016,7 @@ export default function App() {
   const handleDownloadProjectZip = () => {
     const archiveBytes = buildZipArchive(
       androidProjectFiles.map((file) => ({
-        path: `VoiceAssistAndroid/${file.path}`,
+        path: file.path,
         content: file.content,
       }))
     );

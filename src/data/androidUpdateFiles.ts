@@ -18,9 +18,9 @@ export function buildAndroidUpdateFiles(config: AutoUpdateConfig): AndroidSource
       group: 'Auto-Update & CI/CD',
       language: 'yaml',
       summary:
-        'Builds APK automatically on every push to main, computes SHA-256, writes version.json, and publishes a GitHub Release so installed phones auto-detect the update.',
+        'Builds APK automatically on every push to main or master using Gradle 8.9 (no gradlew required), computes SHA-256, writes version.json, and publishes a GitHub Release so installed phones auto-detect the update.',
       privilegeNote: 'User-Authorized',
-      content: `name: Android Auto-Build & Release
+      content: `name: Build & Auto-Release Jarvis Android APK
 
 # IMPORTANT: Always host this project in its OWN separate GitHub repository
 # (${owner}/${repo}) with unique applicationId (${appId})
@@ -30,6 +30,7 @@ on:
   push:
     branches:
       - main
+      - master
   workflow_dispatch:
 
 permissions:
@@ -48,7 +49,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Cache debug signing keystore for seamless in-app updates
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: jarvis-android-debug-keystore-v1
 
       - name: Compute auto-incrementing version
         id: ver
@@ -63,37 +74,41 @@ jobs:
         id: signing
         run: |
           if [ -n "\${{ secrets.KEYSTORE_BASE64 }}" ]; then
-            echo "\${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > app/release-keystore.jks
+            echo "\${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > android-app/app/release-keystore.jks
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build Android APK
+        working-directory: android-app
         env:
           KEYSTORE_PASSWORD: \${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: \${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: \${{ secrets.KEY_PASSWORD }}
         run: |
-          chmod +x gradlew
           if [ "\${{ steps.signing.outputs.signed }}" = "true" ]; then
-            ./gradlew assembleRelease \\
+            gradle assembleRelease \\
               -PversionCode=\${{ steps.ver.outputs.code }} \\
-              -PversionName=\${{ steps.ver.outputs.name }}
-            cp app/build/outputs/apk/release/app-release.apk app-latest.apk
+              -PversionName=\${{ steps.ver.outputs.name }} \\
+              -PgithubRepo=\${{ github.repository }} \\
+              --no-daemon
+            cp app/build/outputs/apk/release/app-release.apk ../app-built.apk
           else
-            ./gradlew assembleDebug \\
+            gradle assembleDebug \\
               -PversionCode=\${{ steps.ver.outputs.code }} \\
-              -PversionName=\${{ steps.ver.outputs.name }}
-            cp app/build/outputs/apk/debug/app-debug.apk app-latest.apk
+              -PversionName=\${{ steps.ver.outputs.name }} \\
+              -PgithubRepo=\${{ github.repository }} \\
+              --no-daemon
+            cp app/build/outputs/apk/debug/app-debug.apk ../app-built.apk
           fi
 
       - name: Generate SHA-256 & version.json manifest
         run: |
-          APK_NAME="jarvis-assistant-\${{ steps.ver.outputs.tag }}.apk"
-          mv app-latest.apk "$APK_NAME"
+          APK_NAME="jarvis-voice-assistant-\${{ steps.ver.outputs.tag }}.apk"
+          mv app-built.apk "$APK_NAME"
           SHA256=$(sha256sum "$APK_NAME" | awk '{print $1}')
-          COMMIT_MSG=$(git log -1 --pretty=%s | sed 's/"/\\\\"/g')
+          COMMIT_MSG=$(git log -1 --pretty=%s | tr '\\\\"' " '" | tr '\\n\\r' '  ')
           cat <<EOF > version.json
           {
             "versionCode": \${{ steps.ver.outputs.code }},
@@ -103,6 +118,7 @@ jobs:
             "apkUrl": "https://github.com/\${{ github.repository }}/releases/latest/download/$APK_NAME",
             "sha256": "$SHA256",
             "changelog": "$COMMIT_MSG",
+            "releaseNotes": "$COMMIT_MSG",
             "mandatory": false
           }
           EOF
@@ -112,7 +128,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: \${{ steps.ver.outputs.tag }}
-          name: "Jarvis Assistant \${{ steps.ver.outputs.tag }}"
+          name: "Jarvis Voice Assistant \${{ steps.ver.outputs.tag }}"
           body: |
             Automated build from commit \`\${{ github.sha }}\`.
             Installed apps automatically check \`version.json\` and prompt the user to install this update in-app.
