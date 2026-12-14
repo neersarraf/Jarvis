@@ -1,0 +1,6 @@
+{
+  "name": "VoiceAssist Studio",
+  "description": "Interactive Android Voice Control Assistant simulator, lock-screen policy workbench, and downloadable Kotlin VoiceInteractionService project framework.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

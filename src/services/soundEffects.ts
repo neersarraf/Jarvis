@@ -1,0 +1,168 @@
+import { normalizeVector, type SoundTheme } from '../engine/voiceProfile';
+
+export type ChimeKind = 'wake' | 'success' | 'reject';
+
+let sharedAudioCtx: AudioContext | null = null;
+
+function getAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const Ctor =
+    window.AudioContext ??
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctor) return null;
+  if (!sharedAudioCtx) {
+    sharedAudioCtx = new Ctor();
+  }
+  if (sharedAudioCtx.state === 'suspended') {
+    void sharedAudioCtx.resume().catch(() => {});
+  }
+  return sharedAudioCtx;
+}
+
+/**
+ * Synthesizes crisp, zero-dependency Jarvis UI chimes via Web Audio API.
+ */
+export function playAssistantChime(
+  kind: ChimeKind,
+  theme: SoundTheme,
+  volume = 0.85
+): void {
+  if (theme === 'silent' || volume <= 0) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  const now = ctx.currentTime;
+  const gainLevel = Math.min(0.28, Math.max(0.02, volume * 0.22));
+
+  const playTone = (
+    freqStart: number,
+    freqEnd: number,
+    startOffset: number,
+    duration: number,
+    type: OscillatorType = 'sine'
+  ) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freqStart, now + startOffset);
+    osc.frequency.exponentialRampToValueAtTime(freqEnd, now + startOffset + duration);
+
+    gain.gain.setValueAtTime(0.0001, now + startOffset);
+    gain.gain.exponentialRampToValueAtTime(gainLevel, now + startOffset + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now + startOffset);
+    osc.stop(now + startOffset + duration + 0.02);
+  };
+
+  if (theme === 'minimal') {
+    if (kind === 'wake') {
+      playTone(620, 740, 0, 0.12, 'sine');
+    } else if (kind === 'success') {
+      playTone(780, 880, 0, 0.14, 'sine');
+    } else {
+      playTone(280, 220, 0, 0.18, 'triangle');
+    }
+    return;
+  }
+
+  // Jarvis Sci-Fi harmonic tones
+  if (kind === 'wake') {
+    playTone(520, 780, 0, 0.11, 'sine');
+    playTone(780, 1040, 0.09, 0.15, 'triangle');
+  } else if (kind === 'success') {
+    playTone(660, 880, 0, 0.1, 'sine');
+    playTone(990, 1320, 0.08, 0.16, 'sine');
+  } else {
+    playTone(320, 240, 0, 0.14, 'sawtooth');
+    playTone(240, 180, 0.15, 0.18, 'sawtooth');
+  }
+}
+
+/**
+ * Records a short real microphone sample via Web Audio API and computes a normalized
+ * 16-band spectral energy vector (voiceprint fingerprint) while streaming live audio level.
+ */
+export async function captureMicrophoneVoiceVector(
+  durationMs = 2400,
+  onLevel?: (level0to1: number) => void
+): Promise<number[]> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Microphone access is not available in this browser.');
+  }
+
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
+  });
+
+  const ctx = getAudioContext();
+  if (!ctx) {
+    stream.getTracks().forEach((t) => t.stop());
+    throw new Error('Web Audio API is not supported in this browser.');
+  }
+
+  const source = ctx.createMediaStreamSource(stream);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 512;
+  analyser.smoothingTimeConstant = 0.7;
+  source.connect(analyser);
+
+  const freqBins = new Uint8Array(analyser.frequencyBinCount);
+  const bandSums = new Array<number>(16).fill(0);
+  let activeFrames = 0;
+
+  return new Promise<number[]>((resolve, reject) => {
+    const startTime = performance.now();
+    let rafId = 0;
+
+    const sampleFrame = () => {
+      analyser.getByteFrequencyData(freqBins);
+
+      // Focus on human speech spectrum (roughly bins 2..98 -> ~180Hz to ~4.5kHz)
+      const startBin = 2;
+      const binsPerBand = 6;
+      let frameEnergy = 0;
+
+      for (let b = 0; b < 16; b++) {
+        let bandVal = 0;
+        for (let k = 0; k < binsPerBand; k++) {
+          bandVal += freqBins[startBin + b * binsPerBand + k] ?? 0;
+        }
+        const avgBand = bandVal / (binsPerBand * 255);
+        frameEnergy += avgBand;
+        bandSums[b] += avgBand;
+      }
+
+      const normalizedLevel = Math.min(1, (frameEnergy / 16) * 2.4);
+      if (normalizedLevel > 0.03) {
+        activeFrames++;
+      }
+      onLevel?.(normalizedLevel);
+
+      if (performance.now() - startTime >= durationMs) {
+        cancelAnimationFrame(rafId);
+        source.disconnect();
+        stream.getTracks().forEach((t) => t.stop());
+        onLevel?.(0);
+
+        if (activeFrames < 3) {
+          reject(new Error('Voice was too quiet. Speak clearly closer to the mic and try again.'));
+          return;
+        }
+
+        resolve(normalizeVector(bandSums));
+        return;
+      }
+
+      rafId = requestAnimationFrame(sampleFrame);
+    };
+
+    rafId = requestAnimationFrame(sampleFrame);
+  });
+}
