@@ -82,7 +82,7 @@ export interface MediaPlayerState {
 export type MediaActionType = 'play' | 'pause' | 'toggle' | 'next' | 'previous';
 
 export type VoiceCommand =
-  | { type: 'MakeCall'; recipientQuery: string }
+  | { type: 'MakeCall'; recipientQuery: string; simLabel?: string }
   | { type: 'SendSms'; recipientQuery: string; message: string }
   | { type: 'SendWhatsApp'; recipientQuery: string; message: string }
   | { type: 'OpenApp'; appNameQuery: string }
@@ -143,6 +143,7 @@ export type ActionResult =
   | {
       kind: 'CallPlaced';
       contact: ContactRecord;
+      simLabel?: string;
       spokenResponse: string;
       steps: PipelineStep[];
     }

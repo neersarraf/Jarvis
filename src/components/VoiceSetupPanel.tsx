@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import {
   CheckCircle2,
+  Loader2,
   Mic,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   UserCheck,
   UserX,
   Volume2,
@@ -21,6 +23,11 @@ import {
   type VoiceSampleRecord,
 } from '../engine/voiceProfile';
 import {
+  getVoicePresetsForGender,
+  resolveRealisticVoicePreset,
+  type VoiceEngineMode,
+} from '../engine/realisticVoice';
+import {
   captureMicrophoneVoiceVector,
   playAssistantChime,
   type ChimeKind,
@@ -32,7 +39,8 @@ interface VoiceSetupPanelProps {
   availableVoices: SpeechSynthesisVoice[];
   ttsEnabled: boolean;
   onToggleTts: () => void;
-  onTestVoice: () => void;
+  onTestVoice: (overridePresetId?: string) => void;
+  isSynthesizingVoice?: boolean;
 }
 
 export function VoiceSetupPanel({
@@ -42,17 +50,25 @@ export function VoiceSetupPanel({
   ttsEnabled,
   onToggleTts,
   onTestVoice,
+  isSynthesizingVoice = false,
 }: VoiceSetupPanelProps) {
   const [recordingPhraseIdx, setRecordingPhraseIdx] = useState<number | null>(null);
   const [liveMicLevel, setLiveMicLevel] = useState(0);
   const [enrollError, setEnrollError] = useState<string | null>(null);
 
   const isEnrolled = Boolean(profile.ownerVoiceprint && profile.enrolledSamples.length >= 3);
+  const genderPresets = getVoicePresetsForGender(profile.assistantGender);
+  const activeNeuralPreset = resolveRealisticVoicePreset(
+    profile.assistantGender,
+    profile.neuralVoicePresetId
+  );
 
   const handleGenderChange = (gender: AssistantGender) => {
+    const defaultPreset = resolveRealisticVoicePreset(gender);
     onUpdateProfile({
       assistantGender: gender,
       assistantName: gender === 'male' ? 'Jarvis' : 'Friday',
+      neuralVoicePresetId: defaultPreset.id,
       preferredVoiceUri: '',
     });
   };
@@ -221,15 +237,15 @@ export function VoiceSetupPanel({
         </div>
       </div>
 
-      {/* 2. Male / Female Assistant Voice & Speech Controls */}
-      <div className="space-y-3 border-b border-slate-100 pb-5">
+      {/* 2. Realistic Human Male / Female Assistant Voice & Speech Controls */}
+      <div className="space-y-3.5 border-b border-slate-100 pb-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-slate-900">
-              Assistant Persona (Male / Female Voice)
+              Realistic Human Voice (Male / Female)
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              Switch between Male (Jarvis) and Female (Friday) voice synthesis, speed, and volume.
+              Natural human-like neural voices for both Male (Jarvis) and Female (Friday) with automatic offline fallback.
             </p>
           </div>
 
@@ -265,10 +281,95 @@ export function VoiceSetupPanel({
           </div>
         </div>
 
+        {/* Voice Engine Quality Selector */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2.5">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 shrink-0 text-emerald-700" />
+            <div>
+              <p className="font-medium text-slate-900">Voice Quality Engine</p>
+              <p className="text-[11px] text-slate-500">
+                {profile.voiceEngineMode === 'neural_hd'
+                  ? 'Natural studio human speech (non-robotic) · auto-switches to device voice if offline'
+                  : 'Fast on-device browser speech (100% offline, zero network calls)'}
+              </p>
+            </div>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Voice quality engine"
+            className="inline-flex rounded-lg bg-slate-200/80 p-0.5"
+          >
+            {(
+              [
+                { id: 'neural_hd', label: 'Realistic Human HD' },
+                { id: 'device_offline', label: 'Offline Device' },
+              ] as { id: VoiceEngineMode; label: string }[]
+            ).map((engine) => (
+              <button
+                key={engine.id}
+                type="button"
+                aria-pressed={profile.voiceEngineMode === engine.id}
+                onClick={() => onUpdateProfile({ voiceEngineMode: engine.id })}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                  profile.voiceEngineMode === engine.id
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {engine.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Curated Realistic Male / Female Human Voice Presets */}
+        {profile.voiceEngineMode === 'neural_hd' && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <p className="font-medium text-slate-700">
+                Select {profile.assistantGender === 'male' ? 'Male (Jarvis)' : 'Female (Friday)'} Realistic Voice
+              </p>
+              <span className="text-[11px] text-slate-500">
+                Active: {activeNeuralPreset.label}
+              </span>
+            </div>
+            <div
+              role="group"
+              aria-label="Realistic human voice presets"
+              className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+            >
+              {genderPresets.map((preset) => {
+                const active = activeNeuralPreset.id === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onUpdateProfile({ neuralVoicePresetId: preset.id })}
+                    className={`flex flex-col items-start rounded-lg border px-3 py-2.5 text-left transition-colors ${
+                      active
+                        ? 'border-emerald-700 bg-emerald-50/90 text-emerald-950'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="font-semibold text-xs">{preset.label}</span>
+                    <span className="mt-0.5 text-[11px] leading-snug text-slate-500">
+                      {preset.tagline}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label htmlFor="system-voice-select" className="block font-medium text-slate-700">
-              System Speech Voice
+              {profile.voiceEngineMode === 'neural_hd'
+                ? 'Offline Fallback Device Voice'
+                : 'System Speech Voice'}
             </label>
             <select
               id="system-voice-select"
@@ -290,11 +391,18 @@ export function VoiceSetupPanel({
           <div className="flex items-end gap-2">
             <button
               type="button"
-              onClick={onTestVoice}
-              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-800 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-emerald-900 whitespace-nowrap"
+              disabled={isSynthesizingVoice}
+              onClick={() => onTestVoice()}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-800 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-emerald-900 disabled:opacity-70 whitespace-nowrap"
             >
-              <Volume2 className="h-3.5 w-3.5" />
-              <span>Test Voice &amp; Greeting</span>
+              {isSynthesizingVoice ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {isSynthesizingVoice ? 'Generating HD Voice...' : 'Test Voice & Greeting'}
+              </span>
             </button>
             <button
               type="button"

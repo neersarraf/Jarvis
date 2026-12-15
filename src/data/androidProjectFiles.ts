@@ -3,6 +3,7 @@ import { ANDROID_VOICE_SERVICE_FILES } from './androidVoiceServiceFiles';
 import { ANDROID_VOICE_PROFILE_FILES } from './androidVoiceProfileFiles';
 import { ANDROID_ACTION_FILES } from './androidActionFiles';
 import { ANDROID_NOTIFICATION_FILES } from './androidNotificationFiles';
+import { ANDROID_POWER_SUITE_FILES } from './androidPowerSuiteFiles';
 import { buildAndroidUpdateFiles } from './androidUpdateFiles';
 import { DEFAULT_UPDATE_CONFIG, type AutoUpdateConfig } from '../engine/updateManager';
 
@@ -31,6 +32,7 @@ export function buildAndroidProjectFiles(
     ...ANDROID_VOICE_PROFILE_FILES,
     ...ANDROID_ACTION_FILES,
     ...ANDROID_NOTIFICATION_FILES,
+    ...ANDROID_POWER_SUITE_FILES,
     ...buildAndroidUpdateFiles(updateConfig),
   ];
 }

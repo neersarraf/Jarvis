@@ -66,7 +66,8 @@ const REMINDER_REGEX =
 const REMINDER_HINGLISH_REGEX =
   /^(?:(\d{1,2}(?::\d{2})?\s*(?:baje|am|pm)?)\s+)?(.+?)\s+ka\s+reminder\s+(?:set karo|laga do|lagao)$/i;
 
-const MEDIA_PLAY_REGEX = /\b(play music|resume music|music play|gaana bajao|gaana play)\b/i;
+const MEDIA_PLAY_REGEX =
+  /\b(play (?:the )?music|resume music|music play|gaana bajao|gaana play|youtube par .+ bajao|play .+ on youtube)\b/i;
 const MEDIA_PAUSE_REGEX = /\b(pause music|stop music|music band|gaana roko|music pause)\b/i;
 const MEDIA_NEXT_REGEX = /\b(next track|next song|agla gaana|skip track)\b/i;
 const MEDIA_PREV_REGEX = /\b(previous track|previous song|pichla gaana)\b/i;
@@ -93,6 +94,9 @@ function normalizeTime24(hourStr: string, minStr?: string, meridiem?: string, hi
  * and as a structured command extractor when running offline/local mode.
  */
 export function parseVoiceCommand(rawInput: string): VoiceCommand {
+  if (/^(?:hey\s+|ok\s+|okay\s+|hello\s+|hi\s+)?(?:jarvis|friday)[,!?.]*$/i.test(rawInput.trim())) {
+    return { type: 'ConversationalReply', replyText: 'Yes Boss' };
+  }
   const normalized = rawInput.trim().replace(POLITE_PREFIX, '').trim();
   if (!normalized) {
     return { type: 'Unknown', rawText: rawInput };
@@ -133,9 +137,11 @@ export function parseVoiceCommand(rawInput: string): VoiceCommand {
     };
   }
 
-  // Read Inbox (emails / messages / WhatsApp / SMS / missed calls)
+  // Read Inbox (emails / messages / WhatsApp / SMS / missed calls / pending notifications)
   if (
-    /\b(read|check|padh|padho|sunao|batao|kiska|unread|inbox)\b/i.test(normalized) &&
+    /\b(read|check|padh|padho|sunao|batao|kiska|unread|inbox|pending|koi|any|which)\b/i.test(
+      normalized
+    ) &&
     /\b(mail|mails|email|emails|gmail|message|messages|msg|whatsapp|sms|missed call|notification|notifications)\b/i.test(
       normalized
     )

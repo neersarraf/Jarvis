@@ -6,6 +6,7 @@ import android.media.ToneGenerator
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
+import android.speech.tts.Voice
 import java.util.Locale
 
 enum class VoiceGender(val id: String) {
@@ -29,7 +30,14 @@ data class VoiceProfileConfig(
     val gender: VoiceGender = VoiceGender.MALE,
     val speechLocaleTag: String = "en-IN",
     val soundEffectsEnabled: Boolean = true,
-    val ownerOnlyVoiceLock: Boolean = false
+    val ownerOnlyVoiceLock: Boolean = false,
+    val sim1Name: String = "Personal",
+    val sim2Name: String = "Office",
+    val wakeWordEnabled: Boolean = false,
+    val hdNaturalVoicePreferred: Boolean = true,
+    val hybridCloudUrl: String = DEFAULT_CLOUD_URL,
+    val hybridCloudEnabled: Boolean = true,
+    val drivingAutoAnnounceEnabled: Boolean = true
 )
 
 class VoiceProfileManager(context: Context) {
@@ -40,24 +48,44 @@ class VoiceProfileManager(context: Context) {
     fun load(): VoiceProfileConfig {
         val rawGreeting = prefs.getString(KEY_GREETING, DEFAULT_GREETING)?.trim().orEmpty()
         val rawLocale = prefs.getString(KEY_LOCALE, DEFAULT_LOCALE)?.trim().orEmpty()
+        val rawSim1 = prefs.getString(KEY_SIM1_NAME, DEFAULT_SIM1)?.trim().orEmpty()
+        val rawSim2 = prefs.getString(KEY_SIM2_NAME, DEFAULT_SIM2)?.trim().orEmpty()
+        val rawCloudUrl = prefs.getString(KEY_CLOUD_URL, DEFAULT_CLOUD_URL)?.trim().orEmpty()
         return VoiceProfileConfig(
             greetingPrefix = rawGreeting.ifBlank { DEFAULT_GREETING },
             gender = VoiceGender.fromId(prefs.getString(KEY_GENDER, VoiceGender.MALE.id)),
             speechLocaleTag = rawLocale.ifBlank { DEFAULT_LOCALE },
             soundEffectsEnabled = prefs.getBoolean(KEY_SOUND_FX, true),
-            ownerOnlyVoiceLock = prefs.getBoolean(KEY_OWNER_LOCK, false)
+            ownerOnlyVoiceLock = prefs.getBoolean(KEY_OWNER_LOCK, false),
+            sim1Name = rawSim1.ifBlank { DEFAULT_SIM1 },
+            sim2Name = rawSim2.ifBlank { DEFAULT_SIM2 },
+            wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD, false),
+            hdNaturalVoicePreferred = prefs.getBoolean(KEY_HD_NATURAL_VOICE, true),
+            hybridCloudUrl = rawCloudUrl.ifBlank { DEFAULT_CLOUD_URL },
+            hybridCloudEnabled = prefs.getBoolean(KEY_CLOUD_ENABLED, true),
+            drivingAutoAnnounceEnabled = prefs.getBoolean(KEY_DRIVING_ANNOUNCE, true)
         )
     }
 
     fun save(config: VoiceProfileConfig) {
         val cleanedGreeting = config.greetingPrefix.trim().ifBlank { DEFAULT_GREETING }
         val cleanedLocale = config.speechLocaleTag.trim().ifBlank { DEFAULT_LOCALE }
+        val cleanedSim1 = config.sim1Name.trim().ifBlank { DEFAULT_SIM1 }
+        val cleanedSim2 = config.sim2Name.trim().ifBlank { DEFAULT_SIM2 }
+        val cleanedCloudUrl = config.hybridCloudUrl.trim().ifBlank { DEFAULT_CLOUD_URL }
         prefs.edit()
             .putString(KEY_GREETING, cleanedGreeting)
             .putString(KEY_GENDER, config.gender.id)
             .putString(KEY_LOCALE, cleanedLocale)
             .putBoolean(KEY_SOUND_FX, config.soundEffectsEnabled)
             .putBoolean(KEY_OWNER_LOCK, config.ownerOnlyVoiceLock)
+            .putString(KEY_SIM1_NAME, cleanedSim1)
+            .putString(KEY_SIM2_NAME, cleanedSim2)
+            .putBoolean(KEY_WAKE_WORD, config.wakeWordEnabled)
+            .putBoolean(KEY_HD_NATURAL_VOICE, config.hdNaturalVoicePreferred)
+            .putString(KEY_CLOUD_URL, cleanedCloudUrl)
+            .putBoolean(KEY_CLOUD_ENABLED, config.hybridCloudEnabled)
+            .putBoolean(KEY_DRIVING_ANNOUNCE, config.drivingAutoAnnounceEnabled)
             .apply()
     }
 
@@ -89,36 +117,92 @@ class VoiceProfileManager(context: Context) {
         }
 
         val targetLang = preferredLocale.language.ifBlank { "en" }
+        val targetCountry = preferredLocale.country
         val allVoices = tts.voices?.toList().orEmpty()
         val langVoices = allVoices.filter { it.locale.language.equals(targetLang, ignoreCase = true) }
             .ifEmpty { allVoices.filter { it.locale.language == "en" } }
 
-        val matchedVoice = langVoices.firstOrNull { voice ->
-            val lower = voice.name.lowercase(Locale.ROOT)
-            when (config.gender) {
-                VoiceGender.MALE ->
-                    lower.contains("male") ||
-                        lower.contains("-ene-") ||
-                        lower.contains("-enc-") ||
-                        lower.contains("-end-") ||
-                        lower.contains("-hid-") ||
-                        lower.contains("-hie-") ||
-                        lower.contains("iod")
-                VoiceGender.FEMALE ->
-                    lower.contains("female") ||
-                        lower.contains("-ena-") ||
-                        lower.contains("-enb-") ||
-                        lower.contains("-hia-") ||
-                        lower.contains("-hic-") ||
-                        lower.contains("iob")
-            }
-        }
-        if (matchedVoice != null) {
-            tts.voice = matchedVoice
+        val rankedVoice = langVoices.maxByOrNull { voice ->
+            scoreVoiceNaturalness(voice, config.gender, targetCountry, config.hdNaturalVoicePreferred)
         }
 
-        tts.setPitch(if (config.gender == VoiceGender.MALE) 0.88f else 1.15f)
-        tts.setSpeechRate(1.0f)
+        val matchedGenderExplicitly = rankedVoice != null &&
+            matchesGenderHints(rankedVoice.name.lowercase(Locale.ROOT), config.gender)
+
+        if (rankedVoice != null) {
+            tts.voice = rankedVoice
+        }
+
+        // Avoid robotic pitch distortion when a native Male/Female neural voice is already selected.
+        val naturalPitch = when {
+            matchedGenderExplicitly && config.gender == VoiceGender.MALE -> 0.98f
+            matchedGenderExplicitly && config.gender == VoiceGender.FEMALE -> 1.02f
+            config.gender == VoiceGender.MALE -> 0.94f
+            else -> 1.07f
+        }
+        tts.setPitch(naturalPitch)
+        tts.setSpeechRate(0.98f)
+    }
+
+    private fun scoreVoiceNaturalness(
+        voice: Voice,
+        gender: VoiceGender,
+        targetCountry: String,
+        preferHdNeural: Boolean
+    ): Int {
+        val lower = voice.name.lowercase(Locale.ROOT)
+        var score = 0
+
+        if (targetCountry.isNotBlank() && voice.locale.country.equals(targetCountry, ignoreCase = true)) {
+            score += 30
+        }
+        if (matchesGenderHints(lower, gender)) {
+            score += 50
+        } else if (matchesGenderHints(lower, if (gender == VoiceGender.MALE) VoiceGender.FEMALE else VoiceGender.MALE)) {
+            score -= 45
+        }
+
+        // Prioritize studio/neural voices over robotic compact voices
+        if (voice.quality >= Voice.QUALITY_VERY_HIGH) score += 35
+        else if (voice.quality >= Voice.QUALITY_HIGH) score += 25
+        else if (voice.quality <= Voice.QUALITY_LOW) score -= 25
+
+        val isNeuralOrNetwork =
+            lower.contains("network") || lower.contains("neural") || lower.contains("wavenet") || lower.contains("-x-")
+        if (preferHdNeural) {
+            if (isNeuralOrNetwork) score += 28
+            if (voice.isNetworkConnectionRequired) score += 12
+        } else {
+            // Offline fast mode prefers local high-quality voices
+            if (!voice.isNetworkConnectionRequired) score += 24
+        }
+
+        return score
+    }
+
+    private fun matchesGenderHints(lowerName: String, gender: VoiceGender): Boolean {
+        return when (gender) {
+            VoiceGender.MALE ->
+                lowerName.contains("male") ||
+                    lowerName.contains("-ene-") ||
+                    lowerName.contains("-enc-") ||
+                    lowerName.contains("-end-") ||
+                    lowerName.contains("-hid-") ||
+                    lowerName.contains("-hie-") ||
+                    lowerName.contains("iod") ||
+                    lowerName.contains("-tpd-") ||
+                    lowerName.contains("-iom-")
+            VoiceGender.FEMALE ->
+                lowerName.contains("female") ||
+                    lowerName.contains("-ena-") ||
+                    lowerName.contains("-enb-") ||
+                    lowerName.contains("-ahp-") ||
+                    lowerName.contains("-hia-") ||
+                    lowerName.contains("-hic-") ||
+                    lowerName.contains("-cfn-") ||
+                    lowerName.contains("iob") ||
+                    lowerName.contains("-tpf-")
+        }
     }
 
     fun playCue(cue: SoundCue) {
@@ -145,7 +229,17 @@ class VoiceProfileManager(context: Context) {
         private const val KEY_LOCALE = "speech_locale"
         private const val KEY_SOUND_FX = "sound_effects_enabled"
         private const val KEY_OWNER_LOCK = "owner_only_voice_lock"
+        private const val KEY_SIM1_NAME = "sim1_name"
+        private const val KEY_SIM2_NAME = "sim2_name"
+        private const val KEY_WAKE_WORD = "wake_word_enabled"
+        private const val KEY_HD_NATURAL_VOICE = "hd_natural_voice_preferred"
+        private const val KEY_CLOUD_URL = "hybrid_cloud_url"
+        private const val KEY_CLOUD_ENABLED = "hybrid_cloud_enabled"
+        private const val KEY_DRIVING_ANNOUNCE = "driving_auto_announce_enabled"
         private const val DEFAULT_GREETING = "Yes Boss"
         private const val DEFAULT_LOCALE = "en-IN"
+        private const val DEFAULT_SIM1 = "Personal"
+        private const val DEFAULT_SIM2 = "Office"
+        private const val DEFAULT_CLOUD_URL = "https://ais-pre-r6fijsufylg7s6b5ahq7i5-89368917782.asia-east1.run.app"
     }
 }

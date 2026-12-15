@@ -1,8 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Code2, Download, Lock, ShieldCheck, Smartphone } from 'lucide-react';
 import { buildAndroidProjectFiles } from './data/androidProjectFiles';
-import { dispatchVoiceCommand } from './engine/commandDispatcher';
+import { dispatchVoiceCommand, resolveContact } from './engine/commandDispatcher';
 import { parseVoiceCommand } from './engine/commandParser';
+import {
+  buildMoodMusicPlayback,
+  buildNotificationSourceReply,
+  buildPendingNotificationCountReply,
+  buildYoutubeSearchUrl,
+  DEFAULT_SIM_CONFIG,
+  detectMusicMood,
+  detectMusicSourcePreference,
+  detectWakeWord,
+  isCameraLaunchCommand,
+  isMoodMusicPromptRequest,
+  isNotificationSourceQuery,
+  isPendingNotificationCheck,
+  parseDirectOnlineSongRequest,
+  resolveSimSelection,
+  type PendingJarvisPrompt,
+  type SimSlotConfig,
+} from './engine/jarvisConversation';
 import {
   DEFAULT_PERMISSIONS,
   SEED_ALARMS,
@@ -51,7 +69,34 @@ import {
   SEED_CUSTOM_RULES,
   type CustomVoiceRule,
 } from './engine/customRules';
-import { converseWithJarvis } from './services/jarvisApi';
+import {
+  buildVoiceTestSentence,
+  resolveRealisticVoicePreset,
+} from './engine/realisticVoice';
+import {
+  DEFAULT_HARDWARE_STATE,
+  executeSmartRoutine,
+  isLiveWebOrWeatherQuery,
+  matchSmartRoutine,
+  parseNavigationCommand,
+  parseProductivityCommand,
+  SEED_CALENDAR_EVENTS,
+  SEED_NOTES,
+  SEED_SMART_ROUTINES,
+  tryExecuteHardwareCommand,
+  type CalendarEventItem,
+  type CountdownTimer,
+  type DeviceHardwareState,
+  type NoteCategory,
+  type PersonalNote,
+  type SmartRoutine,
+} from './engine/assistantPowerSuite';
+import {
+  converseWithJarvis,
+  searchLiveWithJarvis,
+  synthesizeRealisticSpeech,
+  type GroundedSearchSource,
+} from './services/jarvisApi';
 import { captureMicrophoneVoiceVector, playAssistantChime } from './services/soundEffects';
 import { buildZipArchive } from './utils/zipBuilder';
 import { KotlinSourceExplorer } from './components/KotlinSourceExplorer';
@@ -78,10 +123,16 @@ const STORAGE_KEYS = {
   installedVersion: 'voiceassist_installed_version_v1',
   latestRelease: 'voiceassist_latest_release_v1',
   customRules: 'voiceassist_custom_rules_v1',
+  simConfig: 'voiceassist_sim_config_v1',
+  hardware: 'voiceassist_hardware_v1',
+  notes: 'voiceassist_notes_v1',
+  calendarEvents: 'voiceassist_calendar_v1',
+  routines: 'voiceassist_routines_v1',
 };
 
 interface BrowserSpeechRecognition {
   lang: string;
+  continuous?: boolean;
   interimResults: boolean;
   maxAlternatives: number;
   start: () => void;
@@ -148,6 +199,26 @@ export default function App() {
   const [customRules, setCustomRules] = useState<CustomVoiceRule[]>(() =>
     loadFromStorage<CustomVoiceRule[]>(STORAGE_KEYS.customRules, SEED_CUSTOM_RULES)
   );
+  const [simConfig, setSimConfig] = useState<SimSlotConfig>(() => ({
+    ...DEFAULT_SIM_CONFIG,
+    ...loadFromStorage<Partial<SimSlotConfig>>(STORAGE_KEYS.simConfig, {}),
+  }));
+  const [hardware, setHardware] = useState<DeviceHardwareState>(() => ({
+    ...DEFAULT_HARDWARE_STATE,
+    ...loadFromStorage<Partial<DeviceHardwareState>>(STORAGE_KEYS.hardware, {}),
+  }));
+  const [notes, setNotes] = useState<PersonalNote[]>(() =>
+    loadFromStorage<PersonalNote[]>(STORAGE_KEYS.notes, SEED_NOTES)
+  );
+  const [timers, setTimers] = useState<CountdownTimer[]>([]);
+  const [calendarEvents, setCalendarEvents] = useState<CalendarEventItem[]>(() =>
+    loadFromStorage<CalendarEventItem[]>(STORAGE_KEYS.calendarEvents, SEED_CALENDAR_EVENTS)
+  );
+  const [routines, setRoutines] = useState<SmartRoutine[]>(() =>
+    loadFromStorage<SmartRoutine[]>(STORAGE_KEYS.routines, SEED_SMART_ROUTINES)
+  );
+  const [pendingPrompt, setPendingPrompt] = useState<PendingJarvisPrompt>(null);
+  const [wakeWordEnabled, setWakeWordEnabled] = useState(false);
   const [updatePhase, setUpdatePhase] = useState<UpdateInstallPhase>('idle');
   const [ciStageIndex, setCiStageIndex] = useState(0);
   const [updateDownloadProgress, setUpdateDownloadProgress] = useState(0);
@@ -158,9 +229,10 @@ export default function App() {
     [updateConfig]
   );
 
-  const [commandInput, setCommandInput] = useState('Jarvis, morning briefing sunao');
+  const [commandInput, setCommandInput] = useState('Hey Jarvis');
   const [isListeningMic, setIsListeningMic] = useState(false);
   const [isThinking, setIsThinking] = useState(false);
+  const [isSynthesizingVoice, setIsSynthesizingVoice] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
   const [pendingConfirmCommand, setPendingConfirmCommand] = useState<VoiceCommand | null>(null);
   const [latestNotificationToast, setLatestNotificationToast] = useState<InboxItem | null>(null);
@@ -172,9 +244,15 @@ export default function App() {
     result: ActionResult | null;
     isListening: boolean;
     isThinking?: boolean;
+    quickReplies?: string[];
+    youtubeUrl?: string | null;
+    searchSources?: GroundedSearchSource[];
   } | null>(null);
 
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const wakeRecognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const SpeechRecognitionCtor =
     typeof window !== 'undefined'
@@ -196,6 +274,11 @@ export default function App() {
       window.localStorage.setItem(STORAGE_KEYS.installedVersion, JSON.stringify(installedVersion));
       window.localStorage.setItem(STORAGE_KEYS.latestRelease, JSON.stringify(latestRelease));
       window.localStorage.setItem(STORAGE_KEYS.customRules, JSON.stringify(customRules));
+      window.localStorage.setItem(STORAGE_KEYS.simConfig, JSON.stringify(simConfig));
+      window.localStorage.setItem(STORAGE_KEYS.hardware, JSON.stringify(hardware));
+      window.localStorage.setItem(STORAGE_KEYS.notes, JSON.stringify(notes));
+      window.localStorage.setItem(STORAGE_KEYS.calendarEvents, JSON.stringify(calendarEvents));
+      window.localStorage.setItem(STORAGE_KEYS.routines, JSON.stringify(routines));
     } catch {
       // Ignore storage quota issues
     }
@@ -211,11 +294,21 @@ export default function App() {
     installedVersion,
     latestRelease,
     customRules,
+    simConfig,
+    hardware,
+    notes,
+    calendarEvents,
+    routines,
   ]);
 
   useEffect(() => {
     return () => {
       updateTimersRef.current.forEach((id) => window.clearTimeout(id));
+      ttsAbortRef.current?.abort();
+      if (activeAudioRef.current) {
+        activeAudioRef.current.pause();
+        activeAudioRef.current = null;
+      }
     };
   }, []);
 
@@ -238,16 +331,16 @@ export default function App() {
     setVoiceProfile((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  const speakFeedback = useCallback(
+  const speakWithBrowserFallback = useCallback(
     (text: string) => {
-      if (!ttsEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
       try {
         window.speechSynthesis.cancel();
         const utterance = new SpeechSynthesisUtterance(text);
         utterance.lang = speechLocale;
         utterance.rate = voiceProfile.speechRate;
         utterance.volume = voiceProfile.speechVolume;
-        utterance.pitch = voiceProfile.assistantGender === 'male' ? 0.92 : 1.12;
+        utterance.pitch = voiceProfile.assistantGender === 'male' ? 0.96 : 1.05;
 
         const chosen = pickBestBrowserVoice(
           availableVoices.length > 0 ? availableVoices : window.speechSynthesis.getVoices(),
@@ -263,27 +356,263 @@ export default function App() {
         // Ignore TTS failures in headless Chromium
       }
     },
-    [availableVoices, speechLocale, ttsEnabled, voiceProfile]
+    [availableVoices, speechLocale, voiceProfile]
   );
 
-  const handleTestVoice = useCallback(() => {
+  const speakFeedback = useCallback(
+    (text: string, overridePresetId?: string) => {
+      if (typeof window === 'undefined') return;
+      ttsAbortRef.current?.abort();
+      ttsAbortRef.current = null;
+      if (activeAudioRef.current) {
+        activeAudioRef.current.pause();
+        activeAudioRef.current = null;
+      }
+      if ('speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore cancel error
+        }
+      }
+
+      if (!ttsEnabled || !text.trim()) {
+        setIsSynthesizingVoice(false);
+        return;
+      }
+
+      if (voiceProfile.voiceEngineMode === 'neural_hd') {
+        const controller = new AbortController();
+        ttsAbortRef.current = controller;
+        const preset = resolveRealisticVoicePreset(
+          voiceProfile.assistantGender,
+          overridePresetId ?? voiceProfile.neuralVoicePresetId
+        );
+        setIsSynthesizingVoice(true);
+
+        void synthesizeRealisticSpeech({
+          text,
+          gender: voiceProfile.assistantGender,
+          presetId: preset.id,
+          locale: speechLocale,
+          signal: controller.signal,
+        })
+          .then((res) => {
+            if (controller.signal.aborted) return;
+            const audio = new Audio(res.audioUrl);
+            audio.volume = Math.max(0, Math.min(1, voiceProfile.speechVolume));
+            audio.playbackRate = Math.max(0.75, Math.min(1.35, voiceProfile.speechRate));
+            activeAudioRef.current = audio;
+            audio.onended = () => {
+              if (activeAudioRef.current === audio) {
+                activeAudioRef.current = null;
+              }
+            };
+            void audio.play().catch(() => {
+              // Autoplay blocked in headless browser; skip silently
+            });
+          })
+          .catch((err) => {
+            if (controller.signal.aborted) return;
+            if (err instanceof DOMException && err.name === 'AbortError') return;
+            speakWithBrowserFallback(text);
+          })
+          .finally(() => {
+            if (ttsAbortRef.current === controller) {
+              setIsSynthesizingVoice(false);
+            }
+          });
+        return;
+      }
+
+      setIsSynthesizingVoice(false);
+      speakWithBrowserFallback(text);
+    },
+    [speechLocale, speakWithBrowserFallback, ttsEnabled, voiceProfile]
+  );
+
+  const handleTestVoice = useCallback(
+    (overridePresetId?: string) => {
+      if (voiceProfile.playWakeChime) {
+        playAssistantChime('wake', voiceProfile.soundTheme, voiceProfile.speechVolume);
+      }
+      const preset = resolveRealisticVoicePreset(
+        voiceProfile.assistantGender,
+        overridePresetId ?? voiceProfile.neuralVoicePresetId
+      );
+      const sampleLine = buildVoiceTestSentence(voiceProfile);
+      speakFeedback(sampleLine, preset.id);
+      const engineLabel =
+        voiceProfile.voiceEngineMode === 'neural_hd'
+          ? `${preset.label} (Realistic HD)`
+          : `${voiceProfile.assistantGender === 'male' ? 'Male' : 'Female'} Offline Voice`;
+      setActiveOverlay({
+        statusLabel: `${voiceProfile.assistantName} · ${engineLabel}`,
+        transcript: 'Realistic Voice & Greeting Preview',
+        spokenResponse: sampleLine,
+        result: null,
+        isListening: false,
+      });
+    },
+    [speakFeedback, voiceProfile]
+  );
+
+  // Live 1-second countdown timer ticker
+  const hasRunningTimers = timers.some((t) => t.status === 'running');
+  useEffect(() => {
+    if (!hasRunningTimers) return;
+    const intervalId = window.setInterval(() => {
+      let finishedLabel: string | null = null;
+      setTimers((prev) =>
+        prev.map((t) => {
+          if (t.status !== 'running') return t;
+          const nextRemaining = Math.max(0, t.remainingSeconds - 1);
+          if (nextRemaining === 0) {
+            finishedLabel = t.label;
+            return { ...t, remainingSeconds: 0, status: 'done' };
+          }
+          return { ...t, remainingSeconds: nextRemaining };
+        })
+      );
+      if (finishedLabel) {
+        playAssistantChime('wake', voiceProfile.soundTheme, voiceProfile.speechVolume);
+        speakFeedback(`${finishedLabel} complete ho gaya hai!`);
+      }
+    }, 1000);
+    return () => window.clearInterval(intervalId);
+  }, [hasRunningTimers, speakFeedback, voiceProfile.soundTheme, voiceProfile.speechVolume]);
+
+  const handleRunRoutineDirect = useCallback(
+    (routine: SmartRoutine, utteranceLabel?: string) => {
+      const summary = executeSmartRoutine(routine, hardware, alarms);
+      setHardware(summary.nextHardware);
+      if (summary.pauseMedia) {
+        setMediaState((prev) => ({ ...prev, isPlaying: false }));
+      }
+      if (summary.playMood) {
+        const moodKey =
+          summary.playMood === 'romantic' ||
+          summary.playMood === 'party' ||
+          summary.playMood === 'lofi' ||
+          summary.playMood === 'sad' ||
+          summary.playMood === 'workout' ||
+          summary.playMood === 'devotional'
+            ? summary.playMood
+            : 'lofi';
+        const playback = buildMoodMusicPlayback(moodKey, 'youtube_online');
+        setMediaState((prev) => ({
+          isPlaying: true,
+          trackIndex: 0,
+          tracks: [playback.track, ...prev.tracks.filter((t) => t.title !== playback.track.title)],
+        }));
+      }
+      if (summary.ensureAlarm) {
+        const targetAlarm = summary.ensureAlarm;
+        setAlarms((prev) => {
+          const exists = prev.some((a) => a.time24 === targetAlarm.time24);
+          if (exists) {
+            return prev.map((a) =>
+              a.time24 === targetAlarm.time24 ? { ...a, enabled: true } : a
+            );
+          }
+          return [
+            {
+              id: `al-${Date.now()}`,
+              time24: targetAlarm.time24,
+              label: targetAlarm.label,
+              enabled: true,
+            },
+            ...prev,
+          ];
+        });
+      }
+
+      const timestamp = new Date().toTimeString().slice(0, 8);
+      setLogs((prev) => [
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp,
+          utterance: utteranceLabel || routine.name,
+          replyText: summary.spokenSummary,
+          lockMode,
+          resultKind: 'ConversationSpoken',
+          source: 'local',
+          steps: summary.executedSteps.map((detail, idx) => ({
+            stage: `RoutineStep.${idx + 1}`,
+            outcome: 'pass' as const,
+            detail,
+          })),
+        },
+        ...prev.slice(0, 29),
+      ]);
+      if (voiceProfile.playSuccessChime) {
+        playAssistantChime('success', voiceProfile.soundTheme, voiceProfile.speechVolume);
+      }
+      speakFeedback(summary.spokenSummary);
+      setActiveOverlay({
+        statusLabel: `${routine.name} (${summary.executedSteps.length} steps)`,
+        transcript: utteranceLabel || routine.name,
+        spokenResponse: summary.spokenSummary,
+        result: null,
+        isListening: false,
+      });
+    },
+    [alarms, hardware, lockMode, speakFeedback, voiceProfile]
+  );
+
+  const handleSimulateDrivingIncoming = useCallback(() => {
+    setHardware((prev) => ({
+      ...prev,
+      bluetoothOn: true,
+      earbudsConnected: true,
+      drivingModeActive: true,
+      autoAnnounceIncoming: true,
+    }));
+
+    const existingWa = inbox.find((item) => item.channel === 'whatsapp' && item.unread);
+    let targetItem = existingWa;
+    if (!targetItem) {
+      targetItem = {
+        id: `wa-drive-${Date.now()}`,
+        channel: 'whatsapp',
+        senderName: 'Priya Nair',
+        senderAddress: '+91 98112 77045',
+        body: 'Traffic kaisa hai? Dinner 8:30 par shift kar lein kya?',
+        timestamp: new Date().toTimeString().slice(0, 5),
+        unread: true,
+        supportsInlineReply: true,
+        replies: [],
+      };
+      setInbox((prev) => [targetItem!, ...prev]);
+    }
+
+    setLatestNotificationToast(targetItem);
+    const channelLabel =
+      targetItem.channel === 'whatsapp'
+        ? 'WhatsApp'
+        : targetItem.channel === 'gmail'
+          ? 'Email'
+          : 'SMS';
+    const promptLine = `${targetItem.senderName} ka ${channelLabel} aaya hai — padh kar sunau?`;
+    const quickReplies = ['Haan padho', 'Ignore'];
+    setPendingPrompt({
+      kind: 'awaiting_driving_read',
+      inboxItem: targetItem,
+      quickReplies,
+    });
     if (voiceProfile.playWakeChime) {
       playAssistantChime('wake', voiceProfile.soundTheme, voiceProfile.speechVolume);
     }
-    const sampleLine = applyGreetingPrefix(
-      `Main ${voiceProfile.assistantName} hoon. Bataiye kya kaam karna hai?`,
-      voiceProfile,
-      true
-    );
-    speakFeedback(sampleLine);
+    speakFeedback(promptLine);
     setActiveOverlay({
-      statusLabel: `${voiceProfile.assistantName} · ${voiceProfile.assistantGender === 'male' ? 'Male' : 'Female'} Voice Test`,
-      transcript: 'Voice & Greeting Preview',
-      spokenResponse: sampleLine,
+      statusLabel: 'Earbuds / Driving Hands-Free Announce',
+      transcript: `Incoming ${channelLabel} from ${targetItem.senderName}`,
+      spokenResponse: promptLine,
       result: null,
-      isListening: false,
+      isListening: true,
+      quickReplies,
     });
-  }, [speakFeedback, voiceProfile]);
+  }, [inbox, speakFeedback, voiceProfile]);
 
   const applyDispatchedResult = useCallback(
     (
@@ -333,6 +662,7 @@ export default function App() {
             view: 'incall',
             contact: result.contact,
             overKeyguard: effectiveLockMode === 'locked_secure',
+            simLabel: result.simLabel,
           });
           break;
 
@@ -618,6 +948,56 @@ export default function App() {
         return;
       }
 
+      // Helper to log & speak instant conversational/multi-turn Jarvis responses (works online + offline)
+      const recordJarvisTurn = (params: {
+        statusLabel: string;
+        spokenReply: string;
+        stage: string;
+        detail: string;
+        resultKind?: ActionResult['kind'];
+        source?: 'gemini' | 'local';
+        isListening?: boolean;
+        quickReplies?: string[];
+        youtubeUrl?: string | null;
+        searchSources?: GroundedSearchSource[];
+      }) => {
+        const timestamp = new Date().toTimeString().slice(0, 8);
+        setLogs((prev) => [
+          {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            timestamp,
+            utterance,
+            replyText: params.spokenReply,
+            lockMode: effectiveLockMode,
+            resultKind: params.resultKind ?? 'ConversationSpoken',
+            source: params.source ?? 'local',
+            steps: [
+              ...(voiceProfile.ownerVoiceLockEnabled ? [speakerCheck.step] : []),
+              {
+                stage: params.stage,
+                outcome: 'pass',
+                detail: params.detail,
+              },
+            ],
+          },
+          ...prev.slice(0, 29),
+        ]);
+        if (voiceProfile.playSuccessChime && !params.isListening) {
+          playAssistantChime('success', voiceProfile.soundTheme, voiceProfile.speechVolume);
+        }
+        speakFeedback(params.spokenReply);
+        setActiveOverlay({
+          statusLabel: params.statusLabel,
+          transcript: utterance,
+          spokenResponse: params.spokenReply,
+          result: null,
+          isListening: Boolean(params.isListening),
+          quickReplies: params.quickReplies,
+          youtubeUrl: params.youtubeUrl ?? null,
+          searchSources: params.searchSources,
+        });
+      };
+
       // Fast local confirmation handling when a pending confirmation exists
       const localQuickParse = parseVoiceCommand(utterance);
       if (pendingConfirmCommand && localQuickParse.type === 'ConfirmAction') {
@@ -648,8 +1028,237 @@ export default function App() {
         return;
       }
 
-      // Check user-defined custom Hinglish/English voice trigger rules before standard routing
-      const customMatch = matchCustomVoiceRule(utterance, customRules);
+      // 1. Multi-turn conversational follow-ups (Dual-SIM Call Selection / Hindi Mood Music)
+      if (pendingPrompt) {
+        if (localQuickParse.type === 'CancelAction') {
+          setPendingPrompt(null);
+          recordJarvisTurn({
+            statusLabel: 'Cancelled',
+            spokenReply: 'Theek hai, cancel kar diya.',
+            stage: 'ConversationSession',
+            detail: 'User cancelled pending Jarvis follow-up prompt.',
+          });
+          return;
+        }
+
+        if (pendingPrompt.kind === 'awaiting_sim') {
+          const simChoice = resolveSimSelection(utterance, simConfig);
+          if (simChoice) {
+            const targetContactQuery = pendingPrompt.contactQuery;
+            setPendingPrompt(null);
+            const result = dispatchVoiceCommand(
+              {
+                type: 'MakeCall',
+                recipientQuery: targetContactQuery,
+                simLabel: simChoice.simLabel,
+              },
+              {
+                lockMode: effectiveLockMode,
+                allowLockedCalls,
+                allowLockedSms,
+                allowLockedNotifications,
+                isConfirmed: Boolean(opts?.confirmed),
+                permissions,
+              },
+              snapshot
+            );
+            applyDispatchedResult(utterance, attachSpeakerStep(result), effectiveLockMode, 'local');
+            return;
+          }
+
+          // Re-prompt if user didn't name a SIM clearly
+          recordJarvisTurn({
+            statusLabel: `Choose SIM for ${pendingPrompt.contactDisplayName}`,
+            spokenReply: `Samajh nahi aaya — ${simConfig.sim1Name} SIM ya ${simConfig.sim2Name} SIM?`,
+            stage: 'DualSimRouter',
+            detail: `Waiting for SIM choice (${simConfig.sim1Name} / ${simConfig.sim2Name}).`,
+            quickReplies: [simConfig.sim1Name, simConfig.sim2Name, 'Cancel'],
+          });
+          return;
+        }
+
+        if (pendingPrompt.kind === 'awaiting_music_mood') {
+          const detectedMood = detectMusicMood(utterance);
+          const replySourcePref = detectMusicSourcePreference(utterance);
+          const resolvedSource =
+            replySourcePref !== 'auto'
+              ? replySourcePref
+              : pendingPrompt.preferredSource === 'offline'
+                ? 'offline'
+                : 'youtube_online';
+
+          if (detectedMood) {
+            setPendingPrompt(null);
+            const playback = buildMoodMusicPlayback(detectedMood, resolvedSource);
+            setMediaState((prev) => ({
+              isPlaying: true,
+              trackIndex: 0,
+              tracks: [playback.track, ...prev.tracks.filter((t) => t.title !== playback.track.title)],
+            }));
+            recordJarvisTurn({
+              statusLabel:
+                resolvedSource === 'youtube_online'
+                  ? 'Playing Hindi Mix · YouTube Online'
+                  : 'Playing Hindi Mix · Offline Library',
+              spokenReply: playback.spokenReply,
+              stage: resolvedSource === 'youtube_online' ? 'YouTubeMusicRouter' : 'OfflineMediaPlayer',
+              detail: `${playback.track.title} (${playback.track.appLabel}) started.`,
+              resultKind: 'MediaUpdated',
+              youtubeUrl: playback.youtubeUrl,
+            });
+            return;
+          }
+
+          // User named a specific song or artist directly after being asked mood
+          const cleanSong = utterance
+            .replace(/\b(youtube|yt|online|offline|local|play|bajao|song|songs|gaana)\b/gi, '')
+            .trim();
+          if (cleanSong.length >= 2) {
+            setPendingPrompt(null);
+            const isOffline = resolvedSource === 'offline';
+            const youtubeUrl = isOffline ? null : buildYoutubeSearchUrl(`${cleanSong} hindi song`);
+            const track = {
+              id: `song-${Date.now()}`,
+              title: `${cleanSong} (${isOffline ? 'Offline' : 'YouTube'})`,
+              artist: isOffline ? 'Local Device Storage' : 'YouTube Online Stream',
+              appLabel: isOffline ? 'Offline Music' : 'YouTube Online',
+            };
+            setMediaState((prev) => ({
+              isPlaying: true,
+              trackIndex: 0,
+              tracks: [track, ...prev.tracks.filter((t) => t.title !== track.title)],
+            }));
+            recordJarvisTurn({
+              statusLabel: isOffline ? 'Playing Offline Track' : 'Playing on YouTube Online',
+              spokenReply: isOffline
+                ? `Offline library se "${cleanSong}" play kar raha hoon.`
+                : `YouTube par "${cleanSong}" play kar raha hoon.`,
+              stage: isOffline ? 'OfflineMediaPlayer' : 'YouTubeMusicRouter',
+              detail: `Direct song request "${cleanSong}" launched via ${track.appLabel}.`,
+              resultKind: 'MediaUpdated',
+              youtubeUrl,
+            });
+            return;
+          }
+        }
+
+        if (pendingPrompt.kind === 'awaiting_driving_read') {
+          const item = pendingPrompt.inboxItem;
+          const lowerReply = utterance.trim().toLowerCase();
+          if (/\b(ignore|no|nahi|mat|skip|chhodo|dismiss)\b/.test(lowerReply)) {
+            setPendingPrompt(null);
+            recordJarvisTurn({
+              statusLabel: 'Notification Ignored',
+              spokenReply: 'Theek hai, message skip kar diya.',
+              stage: 'DrivingHandsFreeAnnouncer',
+              detail: `Skipped reading message from ${item.senderName} on user request.`,
+            });
+            return;
+          }
+          setInbox((prev) => prev.map((m) => (m.id === item.id ? { ...m, unread: false } : m)));
+          setLatestNotificationToast(null);
+          const replyPrompts = ['Haan 8:30 theek hai', '10 min me pahunch raha hoon', 'No reply'];
+          setPendingPrompt({
+            kind: 'awaiting_driving_reply',
+            inboxItem: item,
+            quickReplies: replyPrompts,
+          });
+          recordJarvisTurn({
+            statusLabel: `Read Aloud · ${item.senderName}`,
+            spokenReply: `${item.senderName} ne likha hai: "${item.body}". Kya aapko reply bhejna hai?`,
+            stage: 'DrivingHandsFreeAnnouncer',
+            detail: `Read message from ${item.senderName} over Bluetooth earbuds and prompted for voice reply.`,
+            isListening: true,
+            quickReplies: replyPrompts,
+          });
+          return;
+        }
+
+        if (pendingPrompt.kind === 'awaiting_driving_reply') {
+          const item = pendingPrompt.inboxItem;
+          const lowerReply = utterance.trim().toLowerCase();
+          if (/\b(no|nahi|skip|ignore|no reply|rehne do)\b/.test(lowerReply)) {
+            setPendingPrompt(null);
+            recordJarvisTurn({
+              statusLabel: 'Driving Mode Ready',
+              spokenReply: 'Theek hai, koi reply nahi bheja.',
+              stage: 'DrivingHandsFreeAnnouncer',
+              detail: 'User declined voice reply.',
+            });
+            return;
+          }
+
+          // If the user speaks a brand-new command (navigation, hardware, routine, timer, call, wake word),
+          // break out of the reply prompt cleanly and execute the new command instead of sending it as a message.
+          const isNewAssistantCommand =
+            detectWakeWord(utterance, voiceProfile.assistantName).isWakeOnly ||
+            Boolean(matchSmartRoutine(utterance, routines)) ||
+            Boolean(tryExecuteHardwareCommand(utterance, hardware)) ||
+            Boolean(parseProductivityCommand(utterance, notes, calendarEvents)) ||
+            Boolean(parseNavigationCommand(utterance)) ||
+            isLiveWebOrWeatherQuery(utterance) ||
+            parseVoiceCommand(utterance).type !== 'Unknown';
+
+          if (isNewAssistantCommand) {
+            setPendingPrompt(null);
+          } else {
+            setPendingPrompt(null);
+            const result = dispatchVoiceCommand(
+              {
+                type: 'ReplyMessage',
+                senderQuery: item.senderName,
+                channel:
+                  item.channel === 'gmail' || item.channel === 'sms' || item.channel === 'whatsapp'
+                    ? item.channel
+                    : 'auto',
+                message: utterance.trim(),
+              },
+              {
+                lockMode: effectiveLockMode,
+                allowLockedCalls,
+                allowLockedSms,
+                allowLockedNotifications: true,
+                isConfirmed: false,
+                permissions,
+              },
+              snapshot
+            );
+            applyDispatchedResult(utterance, attachSpeakerStep(result), effectiveLockMode, 'local');
+            return;
+          }
+        }
+      }
+
+      // 2. Wake-word detection: "Hey Jarvis" -> immediately speaks "Yes Boss" & opens listening overlay
+      const wakeCheck = detectWakeWord(utterance, voiceProfile.assistantName);
+      if (wakeCheck.isWakeOnly) {
+        if (voiceProfile.playWakeChime) {
+          playAssistantChime('wake', voiceProfile.soundTheme, voiceProfile.speechVolume);
+        }
+        const wakeAck = voiceProfile.greetingPrefix?.trim() || 'Yes Boss';
+        recordJarvisTurn({
+          statusLabel: `${voiceProfile.assistantName} · ${wakeAck} (Listening...)`,
+          spokenReply: `${wakeAck}! Boliye kya kaam karna hai?`,
+          stage: 'WakeWordEngine',
+          detail: `Detected "${utterance}". Replied "${wakeAck}" and started command listening.`,
+          isListening: true,
+          quickReplies: [
+            'Call Ram',
+            'Play the music',
+            'Camera open karo',
+            'Koi pending notification hai?',
+          ],
+        });
+        return;
+      }
+
+      const effectiveUtterance = wakeCheck.hasWakeWord ? wakeCheck.remainder : utterance;
+      const effectiveQuickParse = wakeCheck.hasWakeWord
+        ? parseVoiceCommand(effectiveUtterance)
+        : localQuickParse;
+
+      // 3. Check user-defined custom Hinglish/English voice trigger rules before standard routing
+      const customMatch = matchCustomVoiceRule(effectiveUtterance, customRules);
       if (customMatch) {
         const mapped = customRuleToVoiceCommand(customMatch.rule);
         const result = dispatchVoiceCommand(
@@ -680,9 +1289,10 @@ export default function App() {
         return;
       }
 
-      if (brainMode === 'local' || opts?.forceLocal) {
+      // 4. Camera direct launch ("Camera open karo" / "Open camera") - works online & offline
+      if (isCameraLaunchCommand(effectiveUtterance)) {
         const result = dispatchVoiceCommand(
-          localQuickParse,
+          { type: 'OpenApp', appNameQuery: 'Camera' },
           {
             lockMode: effectiveLockMode,
             allowLockedCalls,
@@ -697,7 +1307,370 @@ export default function App() {
         return;
       }
 
-      // Gemini AI conversational NLU via server-side Express proxy
+      // 5. Privacy-First 2-Step Pending Notification Queries (Online & Offline)
+      if (isPendingNotificationCheck(effectiveUtterance)) {
+        const check = buildPendingNotificationCountReply(inbox);
+        recordJarvisTurn({
+          statusLabel:
+            check.unreadCount > 0
+              ? `${check.unreadCount} Pending Notifications`
+              : 'No Pending Notifications',
+          spokenReply: check.spokenReply,
+          stage: 'NotificationListenerService.PrivacyCheck',
+          detail: `Returned yes/no count (${check.unreadCount}) without exposing message content.`,
+          quickReplies:
+            check.unreadCount > 0 ? ['Kiska notification hai?', 'Unread notifications padho'] : undefined,
+        });
+        return;
+      }
+
+      if (isNotificationSourceQuery(effectiveUtterance)) {
+        const src = buildNotificationSourceReply(inbox);
+        recordJarvisTurn({
+          statusLabel: 'Notification Sources (Privacy Safe)',
+          spokenReply: src.spokenReply,
+          stage: 'NotificationListenerService.SourceOnly',
+          detail:
+            src.sources.length > 0
+              ? `Disclosed source apps only: ${src.sources.join(', ')} (message bodies hidden).`
+              : 'No unread notification sources found.',
+        });
+        return;
+      }
+
+      // 6. Direct YouTube Online / Mood Hindi Music ("YouTube par Kesariya bajao" / "Romantic Hindi songs")
+      const directSong = parseDirectOnlineSongRequest(effectiveUtterance);
+      if (directSong) {
+        if (directSong.mood) {
+          const playback = buildMoodMusicPlayback(directSong.mood, directSong.source);
+          setMediaState((prev) => ({
+            isPlaying: true,
+            trackIndex: 0,
+            tracks: [playback.track, ...prev.tracks.filter((t) => t.title !== playback.track.title)],
+          }));
+          recordJarvisTurn({
+            statusLabel:
+              directSong.source === 'youtube_online'
+                ? 'YouTube Online · Hindi Mood Mix'
+                : 'Offline Library · Hindi Mix',
+            spokenReply: playback.spokenReply,
+            stage: directSong.source === 'youtube_online' ? 'YouTubeMusicRouter' : 'OfflineMediaPlayer',
+            detail: `Playing ${playback.track.title} via ${playback.track.appLabel}.`,
+            resultKind: 'MediaUpdated',
+            youtubeUrl: playback.youtubeUrl,
+          });
+          return;
+        }
+
+        const youtubeUrl = buildYoutubeSearchUrl(directSong.query);
+        const track = {
+          id: `yt-direct-${Date.now()}`,
+          title: `${directSong.query} (YouTube)`,
+          artist: 'YouTube Online Search',
+          appLabel: 'YouTube Online',
+        };
+        setMediaState((prev) => ({
+          isPlaying: true,
+          trackIndex: 0,
+          tracks: [track, ...prev.tracks.filter((t) => t.title !== track.title)],
+        }));
+        recordJarvisTurn({
+          statusLabel: 'YouTube Online Stream',
+          spokenReply: `YouTube par "${directSong.query}" play kar raha hoon.`,
+          stage: 'YouTubeMusicRouter',
+          detail: `Launched online YouTube query "${directSong.query}".`,
+          resultKind: 'MediaUpdated',
+          youtubeUrl,
+        });
+        return;
+      }
+
+      // 7. Generic "Play the music" / "Gaana bajao" -> ask user's mood + Online/Offline choice
+      const moodPrompt = isMoodMusicPromptRequest(effectiveUtterance);
+      if (moodPrompt.matched) {
+        const quickReplies = [
+          'Romantic YouTube',
+          'Party YouTube',
+          'Lo-Fi Offline',
+          'Sad Hindi',
+          'Workout',
+          'Devotional',
+        ];
+        setPendingPrompt({
+          kind: 'awaiting_music_mood',
+          preferredSource: moodPrompt.preferredSource,
+          quickReplies,
+        });
+        recordJarvisTurn({
+          statusLabel: 'Select Music Mood (Online / Offline)',
+          spokenReply:
+            'Aaj kaunsa mood hai — Romantic, Party, Lo-Fi, Sad, Workout ya Devotional? Online YouTube par bajau ya offline?',
+          stage: 'MusicMoodPrompt',
+          detail: 'Prompted user for Hindi music mood and YouTube Online vs Offline preference.',
+          quickReplies,
+        });
+        return;
+      }
+
+      // 8. Dual-SIM Conversational Calling ("Call Ram" -> asks Personal or Office SIM)
+      if (effectiveQuickParse.type === 'MakeCall') {
+        const inlineSim = resolveSimSelection(effectiveUtterance, simConfig);
+        const cleanedContactQuery = effectiveQuickParse.recipientQuery
+          .replace(
+            /\b(from|via|using|with|on|se|sim\s*1|sim\s*2|sim|personal|office|work|private)\b/gi,
+            ' '
+          )
+          .replace(/\s+/g, ' ')
+          .trim();
+        const contactQuery = cleanedContactQuery || effectiveQuickParse.recipientQuery;
+        const matchedContact = resolveContact(contactQuery, contacts);
+
+        if (matchedContact && inlineSim) {
+          const result = dispatchVoiceCommand(
+            {
+              type: 'MakeCall',
+              recipientQuery: matchedContact.displayName,
+              simLabel: inlineSim.simLabel,
+            },
+            {
+              lockMode: effectiveLockMode,
+              allowLockedCalls,
+              allowLockedSms,
+              allowLockedNotifications,
+              isConfirmed: Boolean(opts?.confirmed),
+              permissions,
+            },
+            snapshot
+          );
+          applyDispatchedResult(utterance, attachSpeakerStep(result), effectiveLockMode, 'local');
+          return;
+        }
+
+        if (matchedContact && !inlineSim) {
+          const simReplies = [
+            simConfig.sim1Name || 'Personal',
+            simConfig.sim2Name || 'Office',
+            'Cancel',
+          ];
+          setPendingPrompt({
+            kind: 'awaiting_sim',
+            contactQuery: matchedContact.displayName,
+            contactDisplayName: matchedContact.displayName,
+            quickReplies: simReplies,
+          });
+          recordJarvisTurn({
+            statusLabel: `Select SIM for ${matchedContact.displayName}`,
+            spokenReply: `${matchedContact.displayName} ko kaunse SIM se call karu — ${simReplies[0]} ya ${simReplies[1]}?`,
+            stage: 'DualSimPrompt',
+            detail: `Resolved ${matchedContact.displayName}; waiting for user to pick ${simReplies[0]} or ${simReplies[1]} SIM.`,
+            quickReplies: simReplies,
+          });
+          return;
+        }
+      }
+
+      // 8B. Multi-Step Smart Routines ("Good Night Jarvis", "Office Mode", "Driving Mode")
+      const matchedRoutine = matchSmartRoutine(effectiveUtterance, routines);
+      if (matchedRoutine) {
+        handleRunRoutineDirect(matchedRoutine, utterance);
+        return;
+      }
+
+      // 8C. Offline Device & Hardware Controls (Torch, Wi-Fi, Bluetooth, Brightness, Volume, DND, Battery)
+      const hwOutcome = tryExecuteHardwareCommand(effectiveUtterance, hardware);
+      if (hwOutcome) {
+        setHardware(hwOutcome.nextState);
+        recordJarvisTurn({
+          statusLabel: hwOutcome.statusLabel,
+          spokenReply: hwOutcome.spokenReply,
+          stage: 'DeviceHardwareController',
+          detail: hwOutcome.detail,
+        });
+        return;
+      }
+
+      // 8D. Notes, Shopping List, Countdown Timers & Calendar Events (100% offline-ready)
+      const prodAction = parseProductivityCommand(effectiveUtterance, notes, calendarEvents);
+      if (prodAction) {
+        const nowTime = new Date().toTimeString().slice(0, 5);
+        switch (prodAction.kind) {
+          case 'add_note': {
+            const newItem: PersonalNote = {
+              id: `note-${Date.now()}`,
+              content: prodAction.content,
+              category: prodAction.category,
+              completed: false,
+              createdAt: nowTime,
+            };
+            setNotes((prev) => [newItem, ...prev]);
+            recordJarvisTurn({
+              statusLabel:
+                prodAction.category === 'shopping' ? 'Shopping List Updated' : 'Note Saved',
+              spokenReply: prodAction.spokenReply,
+              stage: 'PersonalProductivityStore',
+              detail: `Saved ${prodAction.category}: "${prodAction.content}".`,
+            });
+            return;
+          }
+          case 'read_notes':
+            recordJarvisTurn({
+              statusLabel:
+                prodAction.category === 'shopping' ? 'Shopping List Readout' : 'Notes Readout',
+              spokenReply: prodAction.spokenReply,
+              stage: 'PersonalProductivityStore',
+              detail: `Read ${prodAction.category} items aloud.`,
+            });
+            return;
+          case 'start_timer': {
+            const newTimer: CountdownTimer = {
+              id: `timer-${Date.now()}`,
+              label: prodAction.label,
+              totalSeconds: prodAction.durationSeconds,
+              remainingSeconds: prodAction.durationSeconds,
+              status: 'running',
+            };
+            setTimers((prev) => [newTimer, ...prev]);
+            recordJarvisTurn({
+              statusLabel: `Timer Started · ${prodAction.label}`,
+              spokenReply: prodAction.spokenReply,
+              stage: 'AlarmClock.ACTION_SET_TIMER',
+              detail: `Started countdown timer (${prodAction.durationSeconds}s) for "${prodAction.label}".`,
+            });
+            return;
+          }
+          case 'stop_timers':
+            setTimers((prev) =>
+              prev.map((t) => (t.status === 'running' ? { ...t, status: 'paused' } : t))
+            );
+            recordJarvisTurn({
+              statusLabel: 'Timers Paused',
+              spokenReply: prodAction.spokenReply,
+              stage: 'AlarmClock.ACTION_SET_TIMER',
+              detail: 'Paused all active countdown timers.',
+            });
+            return;
+          case 'add_calendar_event': {
+            const newEv: CalendarEventItem = {
+              id: `cal-${Date.now()}`,
+              title: prodAction.title,
+              dateLabel: prodAction.dateLabel,
+              timeLabel: prodAction.timeLabel,
+            };
+            setCalendarEvents((prev) => [newEv, ...prev]);
+            recordJarvisTurn({
+              statusLabel: 'Calendar Event Added',
+              spokenReply: prodAction.spokenReply,
+              stage: 'CalendarContract.Events',
+              detail: `Scheduled "${prodAction.title}" (${prodAction.dateLabel} ${prodAction.timeLabel}).`,
+            });
+            return;
+          }
+          case 'read_calendar':
+            recordJarvisTurn({
+              statusLabel: 'Calendar Schedule',
+              spokenReply: prodAction.spokenReply,
+              stage: 'CalendarContract.Events',
+              detail: `Read ${calendarEvents.length} upcoming calendar events.`,
+            });
+            return;
+        }
+      }
+
+      // 8E. Turn-by-Turn Google Maps Navigation
+      const navReq = parseNavigationCommand(effectiveUtterance);
+      if (navReq) {
+        setScreenState({
+          view: 'navigation',
+          destination: navReq.destination,
+          mapsUrl: navReq.mapsUrl,
+        });
+        recordJarvisTurn({
+          statusLabel: `Navigating to ${navReq.destination}`,
+          spokenReply: navReq.spokenReply,
+          stage: 'GoogleMapsNavigationIntent',
+          detail: `Launched google.navigation:q=${encodeURIComponent(navReq.destination)}`,
+        });
+        return;
+      }
+
+      // 8F. Live Weather, News & Real-Time Web Search (Gemini + Google Search Grounding)
+      if (isLiveWebOrWeatherQuery(effectiveUtterance)) {
+        if (brainMode === 'local' || opts?.forceLocal) {
+          recordJarvisTurn({
+            statusLabel: 'Offline Mode · Live Search Paused',
+            spokenReply:
+              'Live weather aur web search ke liye Gemini AI (Online) mode chalu kijiye — baaki sab device controls offline chal rahe hain.',
+            stage: 'HybridSearchBridge',
+            detail: 'Skipped Google Search grounding because Local Rules offline mode is active.',
+          });
+          return;
+        }
+
+        setIsThinking(true);
+        setActiveOverlay({
+          statusLabel: `${voiceProfile.assistantName} Searching Google...`,
+          transcript: utterance,
+          spokenResponse: 'Live weather / Google Search se taza jaankari laa raha hoon...',
+          result: null,
+          isListening: false,
+          isThinking: true,
+        });
+
+        try {
+          const liveSearch = await searchLiveWithJarvis({
+            query: effectiveUtterance,
+            assistantName: voiceProfile.assistantName,
+            locale: speechLocale,
+          });
+          setIsThinking(false);
+          recordJarvisTurn({
+            statusLabel:
+              liveSearch.sources.length > 0
+                ? `Live Search (${liveSearch.sources.length} sources)`
+                : 'Live Web Answer',
+            spokenReply: liveSearch.answer,
+            stage: 'Gemini.GoogleSearchGrounding',
+            detail:
+              liveSearch.sources.length > 0
+                ? `Grounded answer with ${liveSearch.sources.length} verified web sources.`
+                : 'Returned live answer via Gemini Search Grounding.',
+            source: 'gemini',
+            searchSources: liveSearch.sources,
+          });
+          return;
+        } catch (err) {
+          setIsThinking(false);
+          const errMsg = err instanceof Error ? err.message : 'Live search unreachable.';
+          setApiError(errMsg);
+          recordJarvisTurn({
+            statusLabel: 'Live Search Offline Fallback',
+            spokenReply:
+              'Abhi internet / Google Search connect nahi ho paya — offline commands (Torch, Timer, Call, Notes, Routines) bina net ke kaam kar rahe hain.',
+            stage: 'HybridSearchBridge.Fallback',
+            detail: errMsg,
+          });
+          return;
+        }
+      }
+
+      if (brainMode === 'local' || opts?.forceLocal) {
+        const result = dispatchVoiceCommand(
+          effectiveQuickParse,
+          {
+            lockMode: effectiveLockMode,
+            allowLockedCalls,
+            allowLockedSms,
+            allowLockedNotifications,
+            isConfirmed: Boolean(opts?.confirmed),
+            permissions,
+          },
+          snapshot
+        );
+        applyDispatchedResult(utterance, attachSpeakerStep(result), effectiveLockMode, 'local');
+        return;
+      }
+
+      // Gemini AI conversational NLU via server-side Express proxy (with automatic offline fallback)
       setIsThinking(true);
       setActiveOverlay({
         statusLabel: `${voiceProfile.assistantName} Thinking...`,
@@ -710,7 +1683,7 @@ export default function App() {
 
       try {
         const aiRes = await converseWithJarvis({
-          utterance,
+          utterance: effectiveUtterance,
           lockMode: effectiveLockMode,
           hasPendingConfirmation: Boolean(pendingConfirmCommand),
           greetingPrefix: voiceProfile.greetingPrefix,
@@ -767,15 +1740,39 @@ export default function App() {
         applyDispatchedResult(utterance, attachSpeakerStep(result), effectiveLockMode, 'gemini');
       } catch (err) {
         setIsThinking(false);
+        // Automatic offline resilience: execute via local offline rule engine if network/API is unreachable
+        if (effectiveQuickParse.type !== 'Unknown') {
+          const offlineResult = dispatchVoiceCommand(
+            effectiveQuickParse,
+            {
+              lockMode: effectiveLockMode,
+              allowLockedCalls,
+              allowLockedSms,
+              allowLockedNotifications,
+              isConfirmed: Boolean(opts?.confirmed),
+              permissions,
+            },
+            snapshot
+          );
+          applyDispatchedResult(
+            utterance,
+            attachSpeakerStep(offlineResult),
+            effectiveLockMode,
+            'local'
+          );
+          return;
+        }
+
         const msg =
           err instanceof Error
             ? err.message
             : 'Unable to reach Gemini assistant service.';
         setApiError(msg);
         setActiveOverlay({
-          statusLabel: 'Gemini API Error',
+          statusLabel: 'Offline Mode Fallback',
           transcript: utterance,
-          spokenResponse: msg,
+          spokenResponse:
+            'Network unavailable hai — offline commands (Call, Camera, Music, Notifications, Alarm, Custom Rules) abhi bhi chal rahe hain.',
           result: null,
           isListening: false,
         });
@@ -788,19 +1785,98 @@ export default function App() {
       allowLockedSms,
       applyDispatchedResult,
       brainMode,
+      calendarEvents,
       contacts,
       customRules,
+      handleRunRoutineDirect,
+      hardware,
       inbox,
       lockMode,
       logs,
       mediaState,
+      notes,
       pendingConfirmCommand,
+      pendingPrompt,
       permissions,
       reminders,
+      routines,
+      simConfig,
       speakFeedback,
+      speechLocale,
       voiceProfile,
     ]
   );
+
+  // Hands-free "Hey Jarvis" browser wake-word listener when toggled On
+  useEffect(() => {
+    if (!wakeWordEnabled || !SpeechRecognitionCtor || isListeningMic) {
+      wakeRecognitionRef.current?.stop();
+      wakeRecognitionRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    const Ctor = SpeechRecognitionCtor as new () => BrowserSpeechRecognition;
+    const wakeRec = new Ctor();
+    wakeRec.lang = speechLocale;
+    wakeRec.continuous = true;
+    wakeRec.interimResults = true;
+    wakeRec.maxAlternatives = 1;
+
+    wakeRec.onresult = (event) => {
+      const len = event.results.length;
+      const latest = event.results[len - 1]?.[0]?.transcript?.trim() ?? '';
+      if (!latest) return;
+      const wake = detectWakeWord(latest, voiceProfile.assistantName);
+      if (wake.hasWakeWord) {
+        wakeRec.stop();
+        setCommandInput(latest);
+        void runCommandPipeline(latest);
+      }
+    };
+
+    wakeRec.onerror = () => {
+      // Silently ignore no-speech / abort errors in wake standby
+    };
+
+    wakeRec.onend = () => {
+      if (!cancelled && wakeWordEnabled && !isListeningMic) {
+        window.setTimeout(() => {
+          if (!cancelled) {
+            try {
+              wakeRec.start();
+            } catch {
+              // Ignore already-started recognition
+            }
+          }
+        }, 450);
+      }
+    };
+
+    wakeRecognitionRef.current = wakeRec;
+    try {
+      wakeRec.start();
+    } catch {
+      // Ignore permission/autoplay errors in restricted environments
+    }
+
+    return () => {
+      cancelled = true;
+      try {
+        wakeRec.stop();
+      } catch {
+        // Ignore
+      }
+      wakeRecognitionRef.current = null;
+    };
+  }, [
+    SpeechRecognitionCtor,
+    isListeningMic,
+    runCommandPipeline,
+    speechLocale,
+    voiceProfile.assistantName,
+    wakeWordEnabled,
+  ]);
 
   const handleToggleMic = () => {
     if (!SpeechRecognitionCtor) return;
@@ -1279,6 +2355,14 @@ export default function App() {
                 screenState={screenState}
                 latestNotificationToast={latestNotificationToast}
                 activeOverlay={activeOverlay}
+                wakeWordEnabled={wakeWordEnabled}
+                onToggleWakeWord={() => setWakeWordEnabled((v) => !v)}
+                simConfig={simConfig}
+                onUpdateSimConfig={(patch) => setSimConfig((prev) => ({ ...prev, ...patch }))}
+                onQuickReplySelect={(reply) => {
+                  setCommandInput(reply);
+                  void runCommandPipeline(reply);
+                }}
                 onTriggerAssist={handleTriggerAssist}
                 onDismissOverlay={() => {
                   if (isListeningMic) {
@@ -1287,6 +2371,7 @@ export default function App() {
                   }
                   setActiveOverlay(null);
                   setPendingConfirmCommand(null);
+                  setPendingPrompt(null);
                 }}
                 onConfirmAction={() => {
                   if (pendingConfirmCommand) {
@@ -1341,6 +2426,7 @@ export default function App() {
                 onUpdateVoiceProfile={updateVoiceProfile}
                 availableVoices={availableVoices}
                 onTestVoice={handleTestVoice}
+                isSynthesizingVoice={isSynthesizingVoice}
                 updateConfig={updateConfig}
                 onUpdateConfig={handleUpdateConfig}
                 installedVersion={installedVersion}
@@ -1360,6 +2446,91 @@ export default function App() {
                 onDeleteCustomRule={handleDeleteCustomRule}
                 onRestoreStarterRules={handleRestoreStarterRules}
                 onImportCustomRules={handleImportCustomRules}
+                hardware={hardware}
+                onUpdateHardware={(patch) => setHardware((prev) => ({ ...prev, ...patch }))}
+                onSimulateDrivingIncoming={handleSimulateDrivingIncoming}
+                routines={routines}
+                onRunRoutine={(routine) => handleRunRoutineDirect(routine)}
+                onToggleRoutine={(id) =>
+                  setRoutines((prev) =>
+                    prev.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r))
+                  )
+                }
+                onAddRoutine={(routine) => setRoutines((prev) => [routine, ...prev])}
+                onDeleteRoutine={(id) =>
+                  setRoutines((prev) => prev.filter((r) => r.id !== id))
+                }
+                notes={notes}
+                timers={timers}
+                calendarEvents={calendarEvents}
+                onAddNote={(content: string, category: NoteCategory) =>
+                  setNotes((prev) => [
+                    {
+                      id: `note-${Date.now()}`,
+                      content,
+                      category,
+                      completed: false,
+                      createdAt: new Date().toTimeString().slice(0, 5),
+                    },
+                    ...prev,
+                  ])
+                }
+                onToggleNote={(id) =>
+                  setNotes((prev) =>
+                    prev.map((n) => (n.id === id ? { ...n, completed: !n.completed } : n))
+                  )
+                }
+                onDeleteNote={(id) => setNotes((prev) => prev.filter((n) => n.id !== id))}
+                onReadShoppingListVoice={() => {
+                  const cmd = 'Shopping list padho';
+                  setCommandInput(cmd);
+                  void runCommandPipeline(cmd);
+                }}
+                onStartTimer={(seconds, label) => {
+                  const timer: CountdownTimer = {
+                    id: `timer-${Date.now()}`,
+                    label,
+                    totalSeconds: seconds,
+                    remainingSeconds: seconds,
+                    status: 'running',
+                  };
+                  setTimers((prev) => [timer, ...prev]);
+                  speakFeedback(`${label} start kar diya hai.`);
+                }}
+                onToggleTimer={(id) =>
+                  setTimers((prev) =>
+                    prev.map((t) =>
+                      t.id === id
+                        ? { ...t, status: t.status === 'running' ? 'paused' : 'running' }
+                        : t
+                    )
+                  )
+                }
+                onResetTimer={(id) =>
+                  setTimers((prev) =>
+                    prev.map((t) =>
+                      t.id === id
+                        ? { ...t, remainingSeconds: t.totalSeconds, status: 'paused' }
+                        : t
+                    )
+                  )
+                }
+                onDeleteTimer={(id) => setTimers((prev) => prev.filter((t) => t.id !== id))}
+                onAddCalendarEvent={(title, dateLabel, timeLabel, location) =>
+                  setCalendarEvents((prev) => [
+                    {
+                      id: `cal-${Date.now()}`,
+                      title,
+                      dateLabel,
+                      timeLabel,
+                      location: location || undefined,
+                    },
+                    ...prev,
+                  ])
+                }
+                onDeleteCalendarEvent={(id) =>
+                  setCalendarEvents((prev) => prev.filter((ev) => ev.id !== id))
+                }
               />
             )}
 

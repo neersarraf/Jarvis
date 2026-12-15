@@ -7,6 +7,7 @@ import {
   Pause,
   Play,
   Plus,
+  Radio,
   Send,
   SkipBack,
   SkipForward,
@@ -38,12 +39,24 @@ import type {
   UpdateInstallPhase,
 } from '../engine/updateManager';
 import type { CustomVoiceRule } from '../engine/customRules';
+import type { SimSlotConfig } from '../engine/jarvisConversation';
+import type {
+  CalendarEventItem,
+  CountdownTimer,
+  DeviceHardwareState,
+  NoteCategory,
+  PersonalNote,
+  SmartRoutine,
+} from '../engine/assistantPowerSuite';
+import type { GroundedSearchSource } from '../services/jarvisApi';
 import { QUICK_COMMANDS } from '../engine/seedData';
 import { PhoneEmulator, type PhoneScreenState } from './PhoneEmulator';
 import { VoiceSetupPanel } from './VoiceSetupPanel';
 import { AutoUpdatePanel } from './AutoUpdatePanel';
 import { VoiceCommandReferenceCard } from './VoiceCommandReferenceCard';
 import { CustomRulesModal } from './CustomRulesModal';
+import { DeviceRoutinesPanel } from './DeviceRoutinesPanel';
+import { NotesTimersPanel } from './NotesTimersPanel';
 
 export type AssistantBrainMode = 'gemini' | 'local';
 export type SpeechLocale = 'en-IN' | 'hi-IN' | 'en-US';
@@ -83,7 +96,15 @@ interface SimulatorWorkspaceProps {
     result: ActionResult | null;
     isListening: boolean;
     isThinking?: boolean;
+    quickReplies?: string[];
+    youtubeUrl?: string | null;
+    searchSources?: GroundedSearchSource[];
   } | null;
+  wakeWordEnabled: boolean;
+  onToggleWakeWord: () => void;
+  simConfig: SimSlotConfig;
+  onUpdateSimConfig: (patch: Partial<SimSlotConfig>) => void;
+  onQuickReplySelect: (reply: string) => void;
   onTriggerAssist: () => void;
   onDismissOverlay: () => void;
   onConfirmAction: () => void;
@@ -115,7 +136,8 @@ interface SimulatorWorkspaceProps {
   voiceProfile: VoiceProfileSettings;
   onUpdateVoiceProfile: (patch: Partial<VoiceProfileSettings>) => void;
   availableVoices: SpeechSynthesisVoice[];
-  onTestVoice: () => void;
+  onTestVoice: (overridePresetId?: string) => void;
+  isSynthesizingVoice?: boolean;
   updateConfig: AutoUpdateConfig;
   onUpdateConfig: (patch: Partial<AutoUpdateConfig>) => void;
   installedVersion: InstalledAppVersion;
@@ -135,9 +157,39 @@ interface SimulatorWorkspaceProps {
   onDeleteCustomRule: (id: string) => void;
   onRestoreStarterRules: () => void;
   onImportCustomRules: (imported: CustomVoiceRule[]) => void;
+  hardware: DeviceHardwareState;
+  onUpdateHardware: (patch: Partial<DeviceHardwareState>) => void;
+  onSimulateDrivingIncoming: () => void;
+  routines: SmartRoutine[];
+  onRunRoutine: (routine: SmartRoutine) => void;
+  onToggleRoutine: (id: string) => void;
+  onAddRoutine: (routine: SmartRoutine) => void;
+  onDeleteRoutine: (id: string) => void;
+  notes: PersonalNote[];
+  timers: CountdownTimer[];
+  calendarEvents: CalendarEventItem[];
+  onAddNote: (content: string, category: NoteCategory) => void;
+  onToggleNote: (id: string) => void;
+  onDeleteNote: (id: string) => void;
+  onReadShoppingListVoice: () => void;
+  onStartTimer: (seconds: number, label: string) => void;
+  onToggleTimer: (id: string) => void;
+  onResetTimer: (id: string) => void;
+  onDeleteTimer: (id: string) => void;
+  onAddCalendarEvent: (title: string, dateLabel: string, timeLabel: string, location: string) => void;
+  onDeleteCalendarEvent: (id: string) => void;
 }
 
-type InspectorTab = 'trace' | 'voice' | 'updates' | 'inbox' | 'utilities' | 'contacts' | 'apps';
+type InspectorTab =
+  | 'trace'
+  | 'device'
+  | 'notes'
+  | 'voice'
+  | 'updates'
+  | 'inbox'
+  | 'utilities'
+  | 'contacts'
+  | 'apps';
 type InboxFilter = 'all' | 'unread' | 'gmail' | 'whatsapp' | 'sms';
 
 export function SimulatorWorkspace({
@@ -169,6 +221,11 @@ export function SimulatorWorkspace({
   screenState,
   latestNotificationToast,
   activeOverlay,
+  wakeWordEnabled,
+  onToggleWakeWord,
+  simConfig,
+  onUpdateSimConfig,
+  onQuickReplySelect,
   onTriggerAssist,
   onDismissOverlay,
   onConfirmAction,
@@ -196,6 +253,7 @@ export function SimulatorWorkspace({
   onUpdateVoiceProfile,
   availableVoices,
   onTestVoice,
+  isSynthesizingVoice = false,
   updateConfig,
   onUpdateConfig,
   installedVersion,
@@ -215,6 +273,27 @@ export function SimulatorWorkspace({
   onDeleteCustomRule,
   onRestoreStarterRules,
   onImportCustomRules,
+  hardware,
+  onUpdateHardware,
+  onSimulateDrivingIncoming,
+  routines,
+  onRunRoutine,
+  onToggleRoutine,
+  onAddRoutine,
+  onDeleteRoutine,
+  notes,
+  timers,
+  calendarEvents,
+  onAddNote,
+  onToggleNote,
+  onDeleteNote,
+  onReadShoppingListVoice,
+  onStartTimer,
+  onToggleTimer,
+  onResetTimer,
+  onDeleteTimer,
+  onAddCalendarEvent,
+  onDeleteCalendarEvent,
 }: SimulatorWorkspaceProps) {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('trace');
   const [inboxFilter, setInboxFilter] = useState<InboxFilter>('all');
@@ -342,6 +421,26 @@ export function SimulatorWorkspace({
                 <option value="hi-IN">Hindi (hi-IN)</option>
                 <option value="en-US">English (en-US)</option>
               </select>
+
+              <button
+                type="button"
+                onClick={onToggleWakeWord}
+                aria-pressed={wakeWordEnabled}
+                className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  wakeWordEnabled
+                    ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
+                    : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Radio
+                  className={`h-3.5 w-3.5 ${
+                    wakeWordEnabled ? 'text-emerald-700' : 'text-slate-400'
+                  }`}
+                />
+                <span>
+                  Hey {voiceProfile.assistantName}: {wakeWordEnabled ? 'On' : 'Off'}
+                </span>
+              </button>
 
               <button
                 type="button"
@@ -662,6 +761,8 @@ export function SimulatorWorkspace({
               {(
                 [
                   { id: 'trace', label: `Trace (${logs.length})` },
+                  { id: 'device', label: 'Device & Routines' },
+                  { id: 'notes', label: `Notes & Timers (${timers.length})` },
                   { id: 'voice', label: 'Voice Setup' },
                   { id: 'updates', label: `Auto-Update (v${installedVersion.versionName})` },
                   { id: 'inbox', label: `Inbox (${unreadCount} unread)` },
@@ -805,16 +906,85 @@ export function SimulatorWorkspace({
               </div>
             )}
 
-            {/* TAB 1B: VOICE, GREETING, SOUND & OWNER VOICE LOCK SETUP */}
-            {inspectorTab === 'voice' && (
-              <VoiceSetupPanel
-                profile={voiceProfile}
-                onUpdateProfile={onUpdateVoiceProfile}
-                availableVoices={availableVoices}
-                ttsEnabled={ttsEnabled}
-                onToggleTts={onToggleTts}
-                onTestVoice={onTestVoice}
+            {/* TAB 1A: DEVICE HARDWARE & SMART ROUTINES */}
+            {inspectorTab === 'device' && (
+              <DeviceRoutinesPanel
+                assistantName={voiceProfile.assistantName}
+                hardware={hardware}
+                onUpdateHardware={onUpdateHardware}
+                onSimulateDrivingIncoming={onSimulateDrivingIncoming}
+                routines={routines}
+                onRunRoutine={onRunRoutine}
+                onToggleRoutine={onToggleRoutine}
+                onAddRoutine={onAddRoutine}
+                onDeleteRoutine={onDeleteRoutine}
               />
+            )}
+
+            {/* TAB 1A2: NOTES, SHOPPING LIST, TIMERS & CALENDAR */}
+            {inspectorTab === 'notes' && (
+              <NotesTimersPanel
+                notes={notes}
+                timers={timers}
+                calendarEvents={calendarEvents}
+                onAddNote={onAddNote}
+                onToggleNote={onToggleNote}
+                onDeleteNote={onDeleteNote}
+                onReadShoppingListVoice={onReadShoppingListVoice}
+                onStartTimer={onStartTimer}
+                onToggleTimer={onToggleTimer}
+                onResetTimer={onResetTimer}
+                onDeleteTimer={onDeleteTimer}
+                onAddCalendarEvent={onAddCalendarEvent}
+                onDeleteCalendarEvent={onDeleteCalendarEvent}
+              />
+            )}
+
+            {/* TAB 1B: VOICE, GREETING, SOUND, DUAL-SIM & OWNER VOICE LOCK SETUP */}
+            {inspectorTab === 'voice' && (
+              <div className="space-y-5">
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+                  <p className="text-xs font-semibold text-slate-900">
+                    Dual-SIM Voice Labels (for &ldquo;Call Ram&rdquo; SIM Selection)
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500">
+                    When you say &ldquo;Call Ram&rdquo;, {voiceProfile.assistantName} asks which SIM
+                    to use and dials directly from that slot.
+                  </p>
+                  <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <label className="block text-xs">
+                      <span className="font-medium text-slate-700">SIM 1 Name</span>
+                      <input
+                        type="text"
+                        value={simConfig.sim1Name}
+                        onChange={(e) => onUpdateSimConfig({ sim1Name: e.target.value })}
+                        placeholder="Personal"
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-emerald-700 focus:outline-none"
+                      />
+                    </label>
+                    <label className="block text-xs">
+                      <span className="font-medium text-slate-700">SIM 2 Name</span>
+                      <input
+                        type="text"
+                        value={simConfig.sim2Name}
+                        onChange={(e) => onUpdateSimConfig({ sim2Name: e.target.value })}
+                        placeholder="Office"
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-emerald-700 focus:outline-none"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                <VoiceSetupPanel
+                  profile={voiceProfile}
+                  onUpdateProfile={onUpdateVoiceProfile}
+                  availableVoices={availableVoices}
+                  ttsEnabled={ttsEnabled}
+                  onToggleTts={onToggleTts}
+                  onTestVoice={onTestVoice}
+                  isSynthesizingVoice={isSynthesizingVoice}
+                />
+              </div>
             )}
 
             {/* TAB 1C: GITHUB AUTO-BUILD & IN-APP AUTO-UPDATE */}
@@ -1264,6 +1434,8 @@ export function SimulatorWorkspace({
           lockMode={lockMode}
           screenState={screenState}
           mediaState={mediaState}
+          hardware={hardware}
+          activeTimer={timers.find((t) => t.status === 'running') ?? timers[0] ?? null}
           unreadCount={unreadCount}
           latestNotificationToast={latestNotificationToast}
           activeOverlay={activeOverlay}
@@ -1272,6 +1444,7 @@ export function SimulatorWorkspace({
           onDismissOverlay={onDismissOverlay}
           onConfirmAction={onConfirmAction}
           onCancelAction={onCancelAction}
+          onQuickReplySelect={onQuickReplySelect}
           onUnlockDevice={onUnlockDevice}
           onEndCall={onEndCall}
           onSendWhatsAppManual={onSendWhatsAppManual}

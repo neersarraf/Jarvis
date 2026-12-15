@@ -1,4 +1,5 @@
 import type { PipelineStep } from './types';
+import { DEFAULT_MALE_VOICE_PRESET_ID, type VoiceEngineMode } from './realisticVoice';
 
 export type AssistantGender = 'male' | 'female';
 export type GreetingMode = 'always' | 'wake_only' | 'off';
@@ -19,6 +20,8 @@ export interface VoiceProfileSettings {
   assistantName: string;
   greetingPrefix: string;
   greetingMode: GreetingMode;
+  voiceEngineMode: VoiceEngineMode;
+  neuralVoicePresetId: string;
   preferredVoiceUri: string;
   speechRate: number;
   speechVolume: number;
@@ -53,6 +56,8 @@ export const DEFAULT_VOICE_PROFILE: VoiceProfileSettings = {
   assistantName: 'Jarvis',
   greetingPrefix: 'Yes Boss',
   greetingMode: 'always',
+  voiceEngineMode: 'neural_hd',
+  neuralVoicePresetId: DEFAULT_MALE_VOICE_PRESET_ID,
   preferredVoiceUri: '',
   speechRate: 1.0,
   speechVolume: 0.95,

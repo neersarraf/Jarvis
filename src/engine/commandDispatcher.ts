@@ -636,18 +636,24 @@ export function dispatchVoiceCommand(
         };
       }
 
+      const simNote = command.simLabel ? ` via ${command.simLabel} SIM` : '';
       steps.push({
         stage: 'TelecomManager.placeCall',
         outcome: 'pass',
         detail: isLocked
-          ? 'InCallUI launched above Keyguard via Telecom framework.'
-          : 'Call initiated via TelecomManager.',
+          ? `InCallUI launched above Keyguard via Telecom framework${simNote}.`
+          : `Call initiated via TelecomManager${simNote} (EXTRA_PHONE_ACCOUNT_HANDLE).`,
       });
 
       return {
         kind: 'CallPlaced',
         contact,
-        spokenResponse: aiSpokenOverride || `Calling ${contact.displayName}.`,
+        simLabel: command.simLabel,
+        spokenResponse:
+          aiSpokenOverride ||
+          (command.simLabel
+            ? `${command.simLabel} SIM se ${contact.displayName} ko call laga raha hoon.`
+            : `Calling ${contact.displayName}.`),
         steps,
       };
     }

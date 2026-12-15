@@ -30,6 +30,15 @@ export const SEED_CONTACTS: ContactRecord[] = [
     relation: 'Family',
   },
   {
+    id: 'c-ram',
+    displayName: 'Ram Sharma',
+    phoneNumber: '+91 98765 43210',
+    e164Digits: '919876543210',
+    email: 'ram.sharma@gmail.com',
+    hasWhatsApp: true,
+    relation: 'Friend / Office',
+  },
+  {
     id: 'c-alex',
     displayName: 'Alex Rivera',
     phoneNumber: '+1 (415) 555-0198',
@@ -207,12 +216,14 @@ export const SEED_APPS: InstalledAppRecord[] = [
 ];
 
 export const QUICK_COMMANDS = [
-  { label: 'Morning Briefing', utterance: 'Jarvis, morning briefing sunao' },
-  { label: 'Unread Mails', utterance: 'Mere unread mails padh ke batao kiska mail hai' },
-  { label: 'Priya WhatsApp', utterance: 'Priya ka WhatsApp message padho' },
-  { label: 'Reply Priya', utterance: 'Priya ko reply karo ok 8 baje milte hain' },
-  { label: 'Alarm 6:30', utterance: 'Subah 6:30 ka alarm laga do' },
-  { label: 'Play Music', utterance: 'Music play karo' },
-  { label: 'Call Mom', utterance: 'Call Mom' },
-  { label: 'Open Spotify', utterance: 'Open Spotify' },
+  { label: 'Hey Jarvis', utterance: 'Hey Jarvis' },
+  { label: 'Call Ram', utterance: 'Call Ram' },
+  { label: 'Play Music', utterance: 'Play the music' },
+  { label: 'Camera Open', utterance: 'Camera open karo' },
+  { label: 'Pending Notif?', utterance: 'Koi pending notification hai?' },
+  { label: 'Torch On', utterance: 'Torch on karo' },
+  { label: 'Good Night', utterance: 'Good night Jarvis' },
+  { label: 'Delhi Weather', utterance: 'Aaj Delhi ka mausam kaisa hai?' },
+  { label: '5m Timer', utterance: '5 minute ka timer lagao' },
+  { label: 'Navigate Office', utterance: 'Airport ka rasta dikhao' },
 ];

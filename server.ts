@@ -3,12 +3,31 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  resolvePresetById,
+  resolveRealisticVoicePreset,
+  resolveTtsLanguageTag,
+  sanitizeTtsText,
+} from './src/engine/realisticVoice';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const isProd = process.env.NODE_ENV === 'production';
+
+// Audio TTS requires v1beta (SDK 3.0+ defaults to v1). Initialized once at module scope.
+const audioAi: GoogleGenAI | null = process.env.GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    })
+  : null;
 
 function createGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -223,6 +242,180 @@ async function startServer() {
           : message.includes('429')
             ? 429
             : 502;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/assistant/tts', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      text?: unknown;
+      gender?: unknown;
+      presetId?: unknown;
+      locale?: unknown;
+    };
+
+    const cleanText = sanitizeTtsText(typeof body.text === 'string' ? body.text : '', 420);
+    if (!cleanText) {
+      res.status(400).json({ error: 'Text is required for speech synthesis.' });
+      return;
+    }
+
+    if (!audioAi) {
+      res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      return;
+    }
+
+    const gender = body.gender === 'female' ? 'female' : 'male';
+    const requestedPresetId = typeof body.presetId === 'string' ? body.presetId.trim() : '';
+    const preset =
+      resolvePresetById(requestedPresetId) ?? resolveRealisticVoicePreset(gender, requestedPresetId);
+    const ttsLanguage = resolveTtsLanguageTag(typeof body.locale === 'string' ? body.locale : 'en-IN');
+
+    try {
+      const synthesize = () =>
+        audioAi.interactions.create({
+          model: 'gemini-3.8-flash-lite-tts',
+          input: [
+            {
+              type: 'text',
+              text: cleanText,
+              annotations: [
+                {
+                  type: 'speech_metadata',
+                  style: preset.styleInstruction,
+                },
+              ],
+            },
+          ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [
+              {
+                language: ttsLanguage,
+                voice: preset.geminiVoice,
+              },
+            ],
+          },
+          store: false,
+        });
+
+      let interaction;
+      try {
+        interaction = await synthesize();
+      } catch (firstErr) {
+        const firstMsg = firstErr instanceof Error ? firstErr.message : '';
+        if (firstMsg.includes('503') || firstMsg.includes('UNAVAILABLE')) {
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          interaction = await synthesize();
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const audioData = interaction.output_audio?.data;
+      if (!audioData) {
+        res.status(502).json({ error: 'Neural TTS returned empty audio data.' });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        audioBase64: audioData,
+        mimeType: 'audio/wav',
+        voice: preset.geminiVoice,
+        presetId: preset.id,
+        model: 'gemini-3.8-flash-lite-tts',
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to synthesize realistic voice audio.';
+      const status = message.includes('429') ? 429 : message.includes('503') ? 503 : 502;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/assistant/search', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      query?: unknown;
+      assistantName?: unknown;
+      locale?: unknown;
+    };
+    const query = sanitizeString(body.query, 320);
+    if (!query) {
+      res.status(400).json({ error: 'Search query is required.' });
+      return;
+    }
+
+    const assistantName = sanitizeString(body.assistantName, 32) || 'Jarvis';
+    const locale = sanitizeString(body.locale, 16) || 'en-IN';
+
+    try {
+      const ai = createGeminiClient();
+      const runSearch = () =>
+        ai.interactions.create({
+          model: 'gemini-4-hydrogen',
+          input: query,
+          system_instruction:
+            `You are ${assistantName}, a crisp personal mobile voice assistant (${locale}). ` +
+            'Use Google Search results to give an accurate, up-to-date answer for live weather, news, sports, prices, or general knowledge. ' +
+            'Reply in 1 to 2 short, natural spoken sentences suitable for text-to-speech. Match Hinglish if the user asked in Hinglish/Hindi, otherwise clear natural English. Do not include raw URLs or markdown formatting in the spoken text.',
+          tools: [{ type: 'google_search' }],
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        });
+
+      let interaction;
+      try {
+        interaction = await runSearch();
+      } catch (firstErr) {
+        const firstMsg = firstErr instanceof Error ? firstErr.message : '';
+        if (firstMsg.includes('503') || firstMsg.includes('UNAVAILABLE')) {
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          interaction = await runSearch();
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const answer = (interaction.output_text ?? '').trim();
+      if (!answer) {
+        res.status(502).json({ error: 'Live search returned an empty answer.' });
+        return;
+      }
+
+      const sources: Array<{ title: string; url: string }> = [];
+      const seenUrls = new Set<string>();
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'model_output') {
+          for (const block of step.content ?? []) {
+            if (block.type === 'text') {
+              for (const ann of block.annotations ?? []) {
+                if (ann.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
+                  seenUrls.add(ann.url);
+                  sources.push({
+                    title: (ann.title ?? '').trim() || new URL(ann.url).hostname,
+                    url: ann.url,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      res.json({
+        ok: true,
+        answer,
+        sources: sources.slice(0, 4),
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to reach live web search service.';
+      const status = message.includes('GEMINI_API_KEY')
+        ? 503
+        : message.includes('429')
+          ? 429
+          : 502;
       res.status(status).json({ error: message });
     }
   });

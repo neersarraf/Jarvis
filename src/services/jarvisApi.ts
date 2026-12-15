@@ -193,3 +193,131 @@ export async function converseWithJarvis(params: {
     spokenReply: (payload.result.spokenReply ?? '').trim(),
   };
 }
+
+export interface SynthesizedSpeechResult {
+  audioUrl: string;
+  mimeType: string;
+  voice: string;
+  presetId: string;
+  fromCache: boolean;
+}
+
+const MAX_TTS_CACHE_ENTRIES = 30;
+const ttsBlobUrlCache = new Map<string, SynthesizedSpeechResult>();
+
+function base64ToBlobUrl(base64: string, mimeType: string): string {
+  const binaryStr = window.atob(base64);
+  const len = binaryStr.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mimeType });
+  return URL.createObjectURL(blob);
+}
+
+export async function synthesizeRealisticSpeech(params: {
+  text: string;
+  gender: 'male' | 'female';
+  presetId: string;
+  locale: string;
+  signal?: AbortSignal;
+}): Promise<SynthesizedSpeechResult> {
+  const cleanText = params.text.trim();
+  const cacheKey = `${params.presetId}|${params.locale}|${cleanText.toLowerCase()}`;
+  const cached = ttsBlobUrlCache.get(cacheKey);
+  if (cached) {
+    // Refresh LRU order
+    ttsBlobUrlCache.delete(cacheKey);
+    ttsBlobUrlCache.set(cacheKey, cached);
+    return { ...cached, fromCache: true };
+  }
+
+  const response = await fetch('/api/assistant/tts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: params.signal,
+    body: JSON.stringify({
+      text: cleanText,
+      gender: params.gender,
+      presetId: params.presetId,
+      locale: params.locale,
+    }),
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    audioBase64?: string;
+    mimeType?: string;
+    voice?: string;
+    presetId?: string;
+    error?: string;
+  };
+
+  if (!response.ok || !payload.ok || !payload.audioBase64) {
+    throw new Error(payload.error || `Speech synthesis failed (${response.status}).`);
+  }
+
+  const mimeType = payload.mimeType || 'audio/wav';
+  const audioUrl = base64ToBlobUrl(payload.audioBase64, mimeType);
+  const result: SynthesizedSpeechResult = {
+    audioUrl,
+    mimeType,
+    voice: payload.voice || '',
+    presetId: payload.presetId || params.presetId,
+    fromCache: false,
+  };
+
+  if (ttsBlobUrlCache.size >= MAX_TTS_CACHE_ENTRIES) {
+    const oldestKey = ttsBlobUrlCache.keys().next().value;
+    if (oldestKey) {
+      const oldest = ttsBlobUrlCache.get(oldestKey);
+      if (oldest) URL.revokeObjectURL(oldest.audioUrl);
+      ttsBlobUrlCache.delete(oldestKey);
+    }
+  }
+  ttsBlobUrlCache.set(cacheKey, result);
+  return result;
+}
+
+export interface GroundedSearchSource {
+  title: string;
+  url: string;
+}
+
+export interface GroundedSearchResponse {
+  answer: string;
+  sources: GroundedSearchSource[];
+}
+
+export async function searchLiveWithJarvis(params: {
+  query: string;
+  assistantName: string;
+  locale: string;
+}): Promise<GroundedSearchResponse> {
+  const response = await fetch('/api/assistant/search', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      query: params.query,
+      assistantName: params.assistantName,
+      locale: params.locale,
+    }),
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    answer?: string;
+    sources?: GroundedSearchSource[];
+    error?: string;
+  };
+
+  if (!response.ok || !payload.ok || !payload.answer) {
+    throw new Error(payload.error || `Live search failed (${response.status}).`);
+  }
+
+  return {
+    answer: payload.answer.trim(),
+    sources: Array.isArray(payload.sources) ? payload.sources : [],
+  };
+}

@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  ExternalLink,
   Lock,
   Mail,
   MapPin,
@@ -38,11 +39,17 @@ import type {
   MediaActionType,
   MediaPlayerState,
 } from '../engine/types';
+import {
+  formatSecondsClock,
+  type CountdownTimer,
+  type DeviceHardwareState,
+} from '../engine/assistantPowerSuite';
+import type { GroundedSearchSource } from '../services/jarvisApi';
 import { VoiceWaveform } from './VoiceWaveform';
 
 export type PhoneScreenState =
   | { view: 'idle' }
-  | { view: 'incall'; contact: ContactRecord; overKeyguard: boolean }
+  | { view: 'incall'; contact: ContactRecord; overKeyguard: boolean; simLabel?: string }
   | {
       view: 'whatsapp';
       contact: ContactRecord;
@@ -54,13 +61,16 @@ export type PhoneScreenState =
   | { view: 'app'; app: InstalledAppRecord }
   | { view: 'unlock_challenge'; pendingApp: InstalledAppRecord }
   | { view: 'inbox'; title: string; items: InboxItem[] }
-  | { view: 'briefing'; briefing: BriefingSummary };
+  | { view: 'briefing'; briefing: BriefingSummary }
+  | { view: 'navigation'; destination: string; mapsUrl: string };
 
 interface PhoneEmulatorProps {
   assistantName?: string;
   lockMode: DeviceLockMode;
   screenState: PhoneScreenState;
   mediaState: MediaPlayerState;
+  hardware?: DeviceHardwareState;
+  activeTimer?: CountdownTimer | null;
   unreadCount: number;
   latestNotificationToast: InboxItem | null;
   activeOverlay: {
@@ -70,12 +80,16 @@ interface PhoneEmulatorProps {
     result: ActionResult | null;
     isListening: boolean;
     isThinking?: boolean;
+    quickReplies?: string[];
+    youtubeUrl?: string | null;
+    searchSources?: GroundedSearchSource[];
   } | null;
   installedApps: InstalledAppRecord[];
   onTriggerAssist: () => void;
   onDismissOverlay: () => void;
   onConfirmAction: () => void;
   onCancelAction: () => void;
+  onQuickReplySelect?: (reply: string) => void;
   onUnlockDevice: () => void;
   onEndCall: () => void;
   onSendWhatsAppManual: () => void;
@@ -122,6 +136,8 @@ export function PhoneEmulator({
   lockMode,
   screenState,
   mediaState,
+  hardware,
+  activeTimer,
   unreadCount,
   latestNotificationToast,
   activeOverlay,
@@ -130,6 +146,7 @@ export function PhoneEmulator({
   onDismissOverlay,
   onConfirmAction,
   onCancelAction,
+  onQuickReplySelect,
   onUnlockDevice,
   onEndCall,
   onSendWhatsAppManual,
@@ -156,6 +173,9 @@ export function PhoneEmulator({
       updatePhase === 'installed');
   const isLocked = lockMode !== 'unlocked';
   const currentTrack = mediaState.tracks[mediaState.trackIndex];
+  const brightnessFilter = hardware
+    ? `brightness(${(0.45 + (Math.max(10, Math.min(100, hardware.brightnessPct)) / 100) * 0.55).toFixed(2)})`
+    : undefined;
 
   return (
     <section
@@ -163,19 +183,39 @@ export function PhoneEmulator({
       className="mx-auto w-full max-w-[356px] select-none"
     >
       {/* Hardware chassis */}
-      <div className="rounded-[34px] border border-slate-800 bg-slate-950 p-2.5 shadow-sm">
+      <div className="relative rounded-[34px] border border-slate-800 bg-slate-950 p-2.5 shadow-sm">
+        {/* Physical Torch Top-Edge Indicator */}
+        {hardware?.flashlightOn && (
+          <div
+            data-testid="phone-torch-bar"
+            aria-label="Flashlight active"
+            className="mx-auto mb-1.5 h-1.5 w-24 rounded-full bg-amber-300 shadow-[0_0_14px_rgba(252,211,77,0.95)]"
+          />
+        )}
+
         {/* Screen viewport */}
         <div
           data-testid="phone-screen"
           data-lock-mode={lockMode}
           data-screen-view={screenState.view}
-          className="relative flex h-[640px] flex-col overflow-hidden rounded-[26px] bg-slate-900 text-slate-50"
+          data-torch-on={hardware?.flashlightOn ? 'true' : 'false'}
+          data-dnd-on={hardware?.dndEnabled ? 'true' : 'false'}
+          style={brightnessFilter ? { filter: brightnessFilter } : undefined}
+          className="relative flex h-[640px] flex-col overflow-hidden rounded-[26px] bg-slate-900 text-slate-50 transition-[filter] duration-200"
         >
           {/* Android System Status Bar */}
-          <div className="flex items-center justify-between px-5 pt-3 pb-2 text-xs font-medium text-slate-300 tabular-nums">
-            <div className="flex items-center gap-2">
+          <div className="flex items-center justify-between px-4 pt-3 pb-2 text-xs font-medium text-slate-300 tabular-nums">
+            <div className="flex items-center gap-1.5">
               <span>09:41</span>
-              {unreadCount > 0 && (
+              {activeTimer && (
+                <span
+                  data-testid="phone-status-timer"
+                  className="font-mono text-[10px] font-semibold text-amber-300"
+                >
+                  {formatSecondsClock(activeTimer.remainingSeconds)}
+                </span>
+              )}
+              {!activeTimer && unreadCount > 0 && (
                 <span className="font-mono text-[10px] text-emerald-300">
                   {unreadCount} new
                 </span>
@@ -185,20 +225,25 @@ export function PhoneEmulator({
               className="h-3.5 w-3.5 rounded-full bg-slate-950 ring-1 ring-slate-800"
               aria-hidden="true"
             />
-            <div className="flex items-center gap-2 text-[11px]">
-              {installedVersion && (
+            <div className="flex items-center gap-1.5 text-[10px]">
+              {hardware?.flashlightOn && (
+                <span className="font-mono font-semibold text-amber-300">TORCH</span>
+              )}
+              {hardware?.dndEnabled && (
+                <span className="font-mono font-semibold text-amber-300">DND</span>
+              )}
+              {hardware?.drivingModeActive && (
+                <span className="font-mono font-semibold text-emerald-300">DRV</span>
+              )}
+              {hardware?.earbudsConnected && (
+                <span className="font-mono font-semibold text-emerald-300">BT</span>
+              )}
+              {!hardware?.flashlightOn && !hardware?.dndEnabled && installedVersion && (
                 <span className="font-mono text-[10px] text-slate-400">
                   v{installedVersion.versionName}
                 </span>
               )}
-              <span>
-                {lockMode === 'unlocked'
-                  ? 'Unlocked'
-                  : lockMode === 'direct_boot'
-                    ? 'Direct Boot'
-                    : 'Locked'}
-              </span>
-              <span>94%</span>
+              <span>{hardware?.batteryPct ?? 94}%</span>
             </div>
           </div>
 
@@ -244,6 +289,14 @@ export function PhoneEmulator({
                   <p className="font-mono text-xs text-slate-400 tabular-nums">
                     {screenState.contact.phoneNumber}
                   </p>
+                  {screenState.simLabel && (
+                    <p
+                      data-testid="incall-sim-label"
+                      className="pt-0.5 font-mono text-[11px] font-medium text-amber-300"
+                    >
+                      Calling via {screenState.simLabel} SIM
+                    </p>
+                  )}
                   <p className="pt-1 font-mono text-xs text-emerald-300 tabular-nums">
                     Connected · 00:04
                   </p>
@@ -514,6 +567,60 @@ export function PhoneEmulator({
               </div>
             )}
 
+            {screenState.view === 'navigation' && (
+              <div className="flex flex-1 flex-col bg-slate-900 text-slate-100">
+                <div className="flex items-center justify-between bg-emerald-800 px-4 py-3 text-white">
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-medium text-emerald-100">
+                      Google Maps · Turn-by-Turn
+                    </p>
+                    <p className="truncate text-sm font-semibold">{screenState.destination}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onReturnIdle}
+                    className="rounded-md bg-black/20 px-2.5 py-1 text-xs font-medium text-white hover:bg-black/30"
+                  >
+                    Exit
+                  </button>
+                </div>
+                <div className="flex flex-1 flex-col justify-between p-5">
+                  <div className="space-y-3">
+                    <div className="rounded-xl border border-slate-700 bg-slate-800/80 p-4">
+                      <div className="flex items-center gap-2.5">
+                        <MapPin className="h-5 w-5 shrink-0 text-emerald-400" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white">
+                            Navigating to {screenState.destination}
+                          </p>
+                          <p className="mt-0.5 text-[11px] text-slate-300">
+                            Voice guidance ready · Intent: google.navigation:q=
+                            {encodeURIComponent(screenState.destination)}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                    <a
+                      href={screenState.mapsUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2.5 text-xs font-medium text-white transition-colors hover:bg-emerald-500"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>Open in Google Maps</span>
+                    </a>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onReturnIdle}
+                    className="w-full rounded-lg border border-slate-700 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+                  >
+                    End Navigation
+                  </button>
+                </div>
+              </div>
+            )}
+
             {screenState.view === 'unlock_challenge' && (
               <div className="flex flex-1 flex-col items-center justify-center bg-slate-900 px-6 text-center">
                 <div className="flex h-12 w-12 items-center justify-center rounded-full bg-amber-500/15 text-amber-300">
@@ -746,6 +853,66 @@ export function PhoneEmulator({
                     {activeOverlay.spokenResponse}
                   </p>
                 )}
+
+                {activeOverlay.youtubeUrl && (
+                  <div className="mt-3">
+                    <a
+                      href={activeOverlay.youtubeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-red-500"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>Open on YouTube</span>
+                    </a>
+                  </div>
+                )}
+
+                {activeOverlay.searchSources && activeOverlay.searchSources.length > 0 && (
+                  <div
+                    data-testid="search-grounding-sources"
+                    className="mt-3 space-y-1 border-t border-slate-800 pt-2.5"
+                  >
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                      Google Search Sources
+                    </p>
+                    <div className="flex flex-col gap-1">
+                      {activeOverlay.searchSources.slice(0, 3).map((src) => (
+                        <a
+                          key={src.url}
+                          href={src.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-900/90 px-2.5 py-1.5 text-[11px] text-emerald-300 hover:border-emerald-600 hover:text-emerald-200"
+                        >
+                          <span className="truncate">{src.title}</span>
+                          <ExternalLink className="h-3 w-3 shrink-0" />
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {activeOverlay.quickReplies &&
+                  activeOverlay.quickReplies.length > 0 &&
+                  onQuickReplySelect && (
+                    <div
+                      role="group"
+                      aria-label="Jarvis quick replies"
+                      className="mt-3 flex flex-wrap gap-1.5"
+                    >
+                      {activeOverlay.quickReplies.map((reply) => (
+                        <button
+                          key={reply}
+                          type="button"
+                          onClick={() => onQuickReplySelect(reply)}
+                          className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-100 transition-colors hover:border-emerald-500 hover:bg-emerald-700 hover:text-white"
+                        >
+                          {reply}
+                        </button>
+                      ))}
+                    </div>
+                  )}
 
                 {activeOverlay.result?.kind === 'NeedsConfirmation' && (
                   <div className="mt-3.5 flex items-center gap-2">
