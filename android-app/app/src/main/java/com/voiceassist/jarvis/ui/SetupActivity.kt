@@ -1,6 +1,7 @@
 package com.voiceassist.jarvis.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -9,28 +10,40 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import android.widget.ArrayAdapter
+import android.widget.Spinner
 import com.voiceassist.jarvis.BuildConfig
+import com.voiceassist.jarvis.engine.CustomTriggerRule
+import com.voiceassist.jarvis.engine.CustomTriggerStore
+import com.voiceassist.jarvis.engine.JarvisCommandEngine
 import com.voiceassist.jarvis.notifications.AssistantNotificationListenerService
 import com.voiceassist.jarvis.update.AppUpdateManager
 import com.voiceassist.jarvis.update.ReleaseManifest
 import com.voiceassist.jarvis.update.UpdateCheckResult
+import com.voiceassist.jarvis.voice.OwnerVoiceRecorder
 import com.voiceassist.jarvis.voice.SoundCue
+import com.voiceassist.jarvis.voice.SpeakerVoiceVerifier
+import com.voiceassist.jarvis.voice.VoiceCaptureResult
 import com.voiceassist.jarvis.voice.VoiceGender
 import com.voiceassist.jarvis.voice.VoiceProfileConfig
 import com.voiceassist.jarvis.voice.VoiceProfileManager
@@ -42,33 +55,117 @@ import kotlinx.coroutines.launch
 
 class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
+    private enum class AppTab { JARVIS, VOICE_SETUP, PERMISSIONS, UPDATES }
+
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private lateinit var profileManager: VoiceProfileManager
+    private lateinit var voiceVerifier: SpeakerVoiceVerifier
+    private lateinit var voiceRecorder: OwnerVoiceRecorder
+    private lateinit var customTriggerStore: CustomTriggerStore
+    private lateinit var commandEngine: JarvisCommandEngine
     private lateinit var updateManager: AppUpdateManager
+
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var isListening = false
+    private var activeTab = AppTab.JARVIS
 
+    // Header & Tabs
+    private lateinit var headerTitleText: TextView
+    private lateinit var headerSubtitleText: TextView
+    private val tabButtons = mutableMapOf<AppTab, Button>()
+    private val tabPanels = mutableMapOf<AppTab, View>()
+
+    // Tab 1: Jarvis Console
+    private lateinit var micButton: Button
+    private lateinit var micStatusText: TextView
+    private lateinit var commandInput: EditText
+    private lateinit var replyBadgeText: TextView
+    private lateinit var replyBodyText: TextView
+    private lateinit var inboxBannerText: TextView
+    private lateinit var customRulesButton: Button
+    private lateinit var historyContainer: LinearLayout
+    private val recentHistory = mutableListOf<Pair<String, String>>()
+    private var lastSpokenReply: String = ""
+
+    // Tab 2: Voice Setup
+    private lateinit var enrollmentStatusText: TextView
+    private lateinit var enrollmentProgressBar: ProgressBar
+    private lateinit var recordSampleBtn: Button
+    private lateinit var testVoiceMatchBtn: Button
+    private lateinit var ownerLockSwitch: SwitchCompat
+    private lateinit var greetingInput: EditText
+    private lateinit var maleBtn: Button
+    private lateinit var femaleBtn: Button
+    private lateinit var langHinglishBtn: Button
+    private lateinit var langHindiBtn: Button
+    private lateinit var langEnglishBtn: Button
+    private lateinit var soundFxSwitch: SwitchCompat
+    private var selectedGender: VoiceGender = VoiceGender.MALE
+    private var selectedLocaleTag: String = "en-IN"
+
+    // Tab 3: Permissions
+    private lateinit var permMicStatus: TextView
+    private lateinit var permPhoneStatus: TextView
+    private lateinit var permSmsStatus: TextView
+    private lateinit var permNotifAccessStatus: TextView
+    private lateinit var permInstallStatus: TextView
+
+    // Tab 4: Updates
     private lateinit var updateStatusText: TextView
     private lateinit var downloadProgress: ProgressBar
     private lateinit var installNowButton: Button
-    private lateinit var inboxStatusText: TextView
-
     private var latestAvailableManifest: ReleaseManifest? = null
+
+    private val speechActivityFallback =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            isListening = false
+            updateMicButtonState(false, "Tap mic to speak your next command")
+            if (result.resultCode == Activity.RESULT_OK) {
+                val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                val spoken = matches?.firstOrNull()?.trim().orEmpty()
+                if (spoken.isNotEmpty()) {
+                    commandInput.setText(spoken)
+                    executeCommand(spoken)
+                }
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
         profileManager = VoiceProfileManager(this)
+        voiceVerifier = SpeakerVoiceVerifier(this)
+        voiceRecorder = OwnerVoiceRecorder(this)
+        customTriggerStore = CustomTriggerStore(this)
+        commandEngine = JarvisCommandEngine(this, profileManager, customTriggerStore)
         updateManager = AppUpdateManager(this)
         tts = TextToSpeech(this, this)
 
-        setContentView(buildContentView())
+        val currentProfile = profileManager.load()
+        selectedGender = currentProfile.gender
+        selectedLocaleTag = currentProfile.speechLocaleTag
+
+        setContentView(buildRootLayout())
+        selectTab(AppTab.JARVIS)
+        refreshAllDynamicStatuses()
         checkUpdates(autoShowDialog = true)
     }
 
     override fun onResume() {
         super.onResume()
-        refreshInboxSummary()
+        refreshAllDynamicStatuses()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        refreshAllDynamicStatuses()
     }
 
     override fun onInit(status: Int) {
@@ -80,44 +177,505 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         uiScope.cancel()
+        runCatching { speechRecognizer?.destroy() }
         tts?.stop()
         tts?.shutdown()
         super.onDestroy()
     }
 
-    private fun buildContentView(): View {
-        val rootScroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0B1220"))
-        }
-        val container = LinearLayout(this).apply {
+    private fun buildRootLayout(): View {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(32), dp(20), dp(36))
+            setBackgroundColor(Color.parseColor("#0B1220"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
         }
-        rootScroll.addView(container)
 
-        container.addView(makeHeading("Jarvis Voice Assistant", 24f))
-        container.addView(
-            makeSubtext(
-                "Installed v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) • Repo: ${BuildConfig.GITHUB_REPO}"
+        // Top Header
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            setPadding(dp(18), dp(22), dp(18), dp(14))
+        }
+        headerTitleText = makeHeading("Jarvis Voice Assistant", 21f)
+        headerSubtitleText = makeSubtext("v${BuildConfig.VERSION_NAME} • Greeting: Yes Boss")
+        header.addView(headerTitleText)
+        header.addView(headerSubtitleText)
+        root.addView(header)
+
+        // 4-Tab Navigation Row
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#111827"))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        val tabDefs = listOf(
+            AppTab.JARVIS to "Jarvis",
+            AppTab.VOICE_SETUP to "Voice Setup",
+            AppTab.PERMISSIONS to "Setup",
+            AppTab.UPDATES to "Updates"
+        )
+        for ((tab, label) in tabDefs) {
+            val btn = Button(this).apply {
+                text = label
+                textSize = 12f
+                isAllCaps = false
+                setPadding(dp(6), dp(8), dp(6), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f
+                ).apply {
+                    marginStart = dp(3)
+                    marginEnd = dp(3)
+                }
+                setOnClickListener { selectTab(tab) }
+            }
+            tabButtons[tab] = btn
+            tabRow.addView(btn)
+        }
+        root.addView(tabRow)
+
+        // Scrollable Tab Content Area
+        val contentFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+
+        val jarvisPanel = wrapInScroll(buildJarvisTab())
+        val voiceSetupPanel = wrapInScroll(buildVoiceSetupTab())
+        val permissionsPanel = wrapInScroll(buildPermissionsTab())
+        val updatesPanel = wrapInScroll(buildUpdatesTab())
+
+        tabPanels[AppTab.JARVIS] = jarvisPanel
+        tabPanels[AppTab.VOICE_SETUP] = voiceSetupPanel
+        tabPanels[AppTab.PERMISSIONS] = permissionsPanel
+        tabPanels[AppTab.UPDATES] = updatesPanel
+
+        contentFrame.addView(jarvisPanel)
+        contentFrame.addView(voiceSetupPanel)
+        contentFrame.addView(permissionsPanel)
+        contentFrame.addView(updatesPanel)
+        root.addView(contentFrame)
+
+        return root
+    }
+
+    private fun wrapInScroll(content: View): ScrollView = ScrollView(this).apply {
+        layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        )
+        addView(content)
+    }
+
+    private fun selectTab(tab: AppTab) {
+        activeTab = tab
+        for ((key, view) in tabPanels) {
+            view.visibility = if (key == tab) View.VISIBLE else View.GONE
+        }
+        for ((key, btn) in tabButtons) {
+            val isSelected = key == tab
+            btn.setTextColor(if (isSelected) Color.WHITE else Color.parseColor("#94A3B8"))
+            btn.background = roundedBox(
+                if (isSelected) "#2563EB" else "#1E293B",
+                if (isSelected) "#60A5FA" else "#334155"
+            )
+        }
+        refreshAllDynamicStatuses()
+    }
+
+    // ==================== TAB 1: JARVIS CONSOLE ====================
+    private fun buildJarvisTab(): View {
+        val col = makeTabContainer()
+
+        // Main Voice Mic Card
+        val micCard = makeCard()
+        micCard.addView(makeHeading("Speak to Jarvis (Hinglish & English)", 17f))
+        micStatusText = makeSubtext("Tap the mic button and say: 'Morning briefing sunao' or 'Unread mail padho'")
+        micCard.addView(micStatusText)
+
+        micButton = Button(this).apply {
+            text = "TAP TO SPEAK"
+            textSize = 16f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(dp(16), dp(18), dp(16), dp(18))
+            background = roundedBox("#2563EB", "#60A5FA")
+            layoutParams = marginTop(12)
+            setOnClickListener { handleMicButtonClick() }
+        }
+        micCard.addView(micButton)
+
+        // Type Command Row
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = marginTop(12)
+        }
+        commandInput = EditText(this).apply {
+            hint = "Ya command type karein (e.g. Call Mom, 7 AM alarm)"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            textSize = 14f
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBox("#1E293B", "#334155")
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        }
+        val runBtn = Button(this).apply {
+            text = "Run"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = roundedBox("#059669", "#10B981")
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(8)
+            }
+            setOnClickListener {
+                val cmd = commandInput.text.toString().trim()
+                if (cmd.isNotEmpty()) executeCommand(cmd)
+            }
+        }
+        inputRow.addView(commandInput)
+        inputRow.addView(runBtn)
+        micCard.addView(inputRow)
+        col.addView(micCard)
+
+        // Live Reply Card
+        val replyCard = makeCard()
+        val replyHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        replyBadgeText = TextView(this).apply {
+            text = "READY"
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#38BDF8"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val replayBtn = Button(this).apply {
+            text = "Speak"
+            textSize = 11f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = roundedBox("#1E293B", "#475569")
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setOnClickListener {
+                if (lastSpokenReply.isNotBlank()) speak(lastSpokenReply)
+            }
+        }
+        replyHeaderRow.addView(replyBadgeText)
+        replyHeaderRow.addView(replayBtn)
+        replyCard.addView(replyHeaderRow)
+
+        replyBodyText = TextView(this).apply {
+            text = profileManager.formatReply("Main ready hoon. Mic dabayein ya neeche quick command choose karein.")
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            layoutParams = marginTop(8)
+        }
+        lastSpokenReply = replyBodyText.text.toString()
+        replyCard.addView(replyBodyText)
+        col.addView(replyCard)
+
+        // Live Unread Inbox Banner
+        val inboxCard = makeCard()
+        inboxCard.addView(makeHeading("Live Inbox Reader (Gmail / WhatsApp / SMS)", 15f))
+        inboxBannerText = makeSubtext("0 unread notifications cached.")
+        inboxCard.addView(inboxBannerText)
+        val inboxBtnRow = makeTwoColumnRow(
+            makeSmallButton("Read All Unread", "#4F46E5") { executeCommand("Unread messages padho") },
+            makeSmallButton("Morning Briefing", "#0284C7") { executeCommand("Morning briefing sunao") }
+        )
+        inboxCard.addView(inboxBtnRow)
+        col.addView(inboxCard)
+
+        // Quick Commands Grid
+        val quickCard = makeCard()
+        quickCard.addView(makeHeading("Quick Mobile Commands", 15f))
+        quickCard.addView(
+            makeTwoColumnRow(
+                makeSmallButton("Read Gmail", "#1E293B") { executeCommand("Unread mails padho") },
+                makeSmallButton("Read WhatsApp", "#1E293B") { executeCommand("WhatsApp messages sunao") }
             )
         )
+        quickCard.addView(
+            makeTwoColumnRow(
+                makeSmallButton("Set 7 AM Alarm", "#1E293B") { executeCommand("Set alarm for 7 am") },
+                makeSmallButton("Time & Battery", "#1E293B") { executeCommand("Battery kitni hai") }
+            )
+        )
+        quickCard.addView(
+            makeTwoColumnRow(
+                makeSmallButton("Play Music", "#1E293B") { executeCommand("Play music") },
+                makeSmallButton("Pause Music", "#1E293B") { executeCommand("Pause music") }
+            )
+        )
+        customRulesButton = makeButton("Custom Voice Rules (2)", "#0F766E") {
+            showCustomRulesManagerDialog()
+        }
+        quickCard.addView(customRulesButton)
+        col.addView(quickCard)
 
-        // 1. Auto-Update Card
+        // Recent History Card
+        val histCard = makeCard()
+        histCard.addView(makeHeading("Recent Activity", 15f))
+        historyContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = marginTop(6)
+        }
+        histCard.addView(historyContainer)
+        col.addView(histCard)
+
+        return col
+    }
+
+    // ==================== TAB 2: VOICE SETUP ====================
+    private fun buildVoiceSetupTab(): View {
+        val col = makeTabContainer()
+        val current = profileManager.load()
+
+        // Card 1: Owner-Only Voice Enrollment
+        val enrollCard = makeCard()
+        enrollCard.addView(makeHeading("1. Owner Voice Setup (Sirf Meri Awaaz)", 17f))
+        enrollCard.addView(
+            makeSubtext("Apni awaaz ke 3 samples record karein (e.g. 'Hey Jarvis, Yes Boss') taaki dusre ki awaaz par command reject ho.")
+        )
+
+        enrollmentStatusText = TextView(this).apply {
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#38BDF8"))
+            layoutParams = marginTop(10)
+        }
+        enrollCard.addView(enrollmentStatusText)
+
+        enrollmentProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            visibility = View.GONE
+            layoutParams = marginTop(8)
+        }
+        enrollCard.addView(enrollmentProgressBar)
+
+        recordSampleBtn = makeButton("Record My Voice Sample (1/3)", "#2563EB") {
+            recordOwnerEnrollmentSample()
+        }
+        enrollCard.addView(recordSampleBtn)
+
+        testVoiceMatchBtn = makeSmallButton("Test Voice Match", "#0F766E") {
+            testOwnerVoiceVerification()
+        }
+        val resetBtn = makeSmallButton("Reset Voice", "#7F1D1D") {
+            voiceVerifier.clearEnrollment()
+            refreshEnrollmentUi()
+            Toast.makeText(this, "Voice samples cleared.", Toast.LENGTH_SHORT).show()
+        }
+        enrollCard.addView(makeTwoColumnRow(testVoiceMatchBtn, resetBtn))
+
+        ownerLockSwitch = SwitchCompat(this).apply {
+            text = "Owner-Only Voice Lock (Sirf meri awaaz ko reply de)"
+            setTextColor(Color.WHITE)
+            isChecked = current.ownerOnlyVoiceLock
+            layoutParams = marginTop(12)
+            setOnCheckedChangeListener { buttonView, checked ->
+                if (checked && !voiceVerifier.isEnrolled()) {
+                    buttonView.isChecked = false
+                    Toast.makeText(
+                        this@SetupActivity,
+                        "Pehle upar 3 voice samples record karein!",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    saveVoiceProfileFromUi(speakConfirmation = false)
+                }
+            }
+        }
+        enrollCard.addView(ownerLockSwitch)
+        col.addView(enrollCard)
+
+        // Card 2: Greeting Prefix Setup
+        val greetCard = makeCard()
+        greetCard.addView(makeHeading("2. Greeting Setup (Reply se pehle kya bole)", 17f))
+        greetCard.addView(makeSubtext("Har jawab se pehle Jarvis yeh bolega:"))
+
+        greetingInput = EditText(this).apply {
+            setText(current.greetingPrefix)
+            hint = "Yes Boss"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBox("#1E293B", "#334155")
+            layoutParams = marginTop(8)
+        }
+        greetCard.addView(greetingInput)
+
+        greetCard.addView(
+            makeTwoColumnRow(
+                makeSmallButton("Yes Boss", "#1E293B") { greetingInput.setText("Yes Boss") },
+                makeSmallButton("Ji Boss", "#1E293B") { greetingInput.setText("Ji Boss") }
+            )
+        )
+        greetCard.addView(
+            makeTwoColumnRow(
+                makeSmallButton("Yes Sir", "#1E293B") { greetingInput.setText("Yes Sir") },
+                makeSmallButton("Yes Ma'am", "#1E293B") { greetingInput.setText("Yes Ma'am") }
+            )
+        )
+        col.addView(greetCard)
+
+        // Card 3: Male / Female Voice, Language & Sound Effects
+        val personaCard = makeCard()
+        personaCard.addView(makeHeading("3. Male / Female Assistant & Sound", 17f))
+        personaCard.addView(makeSubtext("Assistant voice choose karein:"))
+
+        maleBtn = makeSmallButton("Male (Jarvis)", "#2563EB") {
+            selectedGender = VoiceGender.MALE
+            updateVoiceChoiceButtons()
+        }
+        femaleBtn = makeSmallButton("Female (Friday)", "#1E293B") {
+            selectedGender = VoiceGender.FEMALE
+            updateVoiceChoiceButtons()
+        }
+        personaCard.addView(makeTwoColumnRow(maleBtn, femaleBtn))
+
+        personaCard.addView(makeSubtext("Language / Accent:"))
+        val langRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = marginTop(8)
+        }
+        langHinglishBtn = makeWeightedBtn("Hinglish") {
+            selectedLocaleTag = "en-IN"
+            updateVoiceChoiceButtons()
+        }
+        langHindiBtn = makeWeightedBtn("Hindi") {
+            selectedLocaleTag = "hi-IN"
+            updateVoiceChoiceButtons()
+        }
+        langEnglishBtn = makeWeightedBtn("English") {
+            selectedLocaleTag = "en-US"
+            updateVoiceChoiceButtons()
+        }
+        langRow.addView(langHinglishBtn)
+        langRow.addView(langHindiBtn)
+        langRow.addView(langEnglishBtn)
+        personaCard.addView(langRow)
+
+        soundFxSwitch = SwitchCompat(this).apply {
+            text = "Sound Effects (Wake beep, Confirm & Reject tones)"
+            setTextColor(Color.WHITE)
+            isChecked = current.soundEffectsEnabled
+            layoutParams = marginTop(12)
+        }
+        personaCard.addView(soundFxSwitch)
+
+        personaCard.addView(makeButton("Save & Test Assistant Voice", "#059669") {
+            saveVoiceProfileFromUi(speakConfirmation = true)
+        })
+        col.addView(personaCard)
+
+        updateVoiceChoiceButtons()
+        refreshEnrollmentUi()
+        return col
+    }
+
+    // ==================== TAB 3: PERMISSIONS & SETUP ====================
+    private fun buildPermissionsTab(): View {
+        val col = makeTabContainer()
+
+        val introCard = makeCard()
+        introCard.addView(makeHeading("Mobile Setup Checklist", 17f))
+        introCard.addView(
+            makeSubtext("Phone me calls, mails, WhatsApp, aur auto-update chalane ke liye yeh permissions ON karein:")
+        )
+        introCard.addView(makeButton("Grant Mic, Contacts, Phone & SMS Now", "#2563EB") {
+            requestCorePermissions()
+        })
+        col.addView(introCard)
+
+        val listCard = makeCard()
+        permMicStatus = addPermissionRow(
+            listCard,
+            "1. Microphone Access",
+            "Voice commands aur owner voice setup ke liye zaroori"
+        ) { requestCorePermissions() }
+
+        permPhoneStatus = addPermissionRow(
+            listCard,
+            "2. Contacts & Phone Calls",
+            "'Call Mom' ya missed calls briefing ke liye"
+        ) { requestCorePermissions() }
+
+        permSmsStatus = addPermissionRow(
+            listCard,
+            "3. SMS & Notifications",
+            "SMS bhejne aur alerts dikhane ke liye"
+        ) { requestCorePermissions() }
+
+        permNotifAccessStatus = addPermissionRow(
+            listCard,
+            "4. Notification Access (Gmail/WhatsApp)",
+            "Unread emails/WhatsApp padhne aur voice reply ke liye"
+        ) { openSettingsSafe(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) }
+
+        addPermissionRow(
+            listCard,
+            "5. Default Voice Assistant",
+            "Lock screen ya power/home hold se Jarvis kholne ke liye"
+        ) { openSettingsSafe(Settings.ACTION_VOICE_INPUT_SETTINGS) }.text = "OPEN SETTINGS"
+
+        permInstallStatus = addPermissionRow(
+            listCard,
+            "6. Allow In-App APK Updates",
+            "Naya version aane par app ke andar se direct install"
+        ) { updateManager.openInstallPermissionSettings() }
+
+        addPermissionRow(
+            listCard,
+            "7. WhatsApp Helper (Optional)",
+            "Accessibility service — sirf agar auto-tap send chahiye"
+        ) { openSettingsSafe(Settings.ACTION_ACCESSIBILITY_SETTINGS) }.text = "OPTIONAL"
+
+        col.addView(listCard)
+        return col
+    }
+
+    // ==================== TAB 4: UPDATES ====================
+    private fun buildUpdatesTab(): View {
+        val col = makeTabContainer()
+
         val updateCard = makeCard()
         updateCard.addView(makeHeading("Auto-Update from GitHub", 17f))
-        updateStatusText = makeSubtext("Checking GitHub Releases for new version...")
+        updateCard.addView(
+            makeSubtext(
+                "Installed: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})\nGitHub Repo: ${BuildConfig.GITHUB_REPO}"
+            )
+        )
+        updateStatusText = makeSubtext("Checking GitHub Releases...")
         updateCard.addView(updateStatusText)
 
         downloadProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
+            layoutParams = marginTop(10)
         }
         updateCard.addView(downloadProgress)
 
-        val checkBtn = makeButton("Check for Update", "#2563EB") {
+        updateCard.addView(makeButton("Check for New Update", "#2563EB") {
             checkUpdates(autoShowDialog = true)
-        }
-        updateCard.addView(checkBtn)
+        })
 
         installNowButton = makeButton("Download & Install Update", "#16A34A") {
             latestAvailableManifest?.let { startDownloadAndInstall(it) }
@@ -125,121 +683,544 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             visibility = View.GONE
         }
         updateCard.addView(installNowButton)
-        container.addView(updateCard)
+        col.addView(updateCard)
 
-        // 2. Voice & Greeting Setup Card
-        val currentProfile = profileManager.load()
-        val voiceCard = makeCard()
-        voiceCard.addView(makeHeading("Voice & Greeting Setup", 17f))
-        voiceCard.addView(makeSubtext("Greeting prefix spoken before every reply:"))
+        return col
+    }
 
-        val greetingInput = EditText(this).apply {
-            setText(currentProfile.greetingPrefix)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#94A3B8"))
-            hint = "Yes Boss"
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundedBox("#1E293B", "#334155")
-        }
-        voiceCard.addView(greetingInput, marginTop(8))
-
-        val genderGroup = RadioGroup(this).apply {
-            orientation = RadioGroup.HORIZONTAL
-        }
-        val maleRadio = RadioButton(this).apply {
-            id = View.generateViewId()
-            text = "Male (Jarvis)"
-            setTextColor(Color.WHITE)
-            isChecked = currentProfile.gender == VoiceGender.MALE
-        }
-        val femaleRadio = RadioButton(this).apply {
-            id = View.generateViewId()
-            text = "Female (Friday)"
-            setTextColor(Color.WHITE)
-            isChecked = currentProfile.gender == VoiceGender.FEMALE
-        }
-        genderGroup.addView(maleRadio)
-        genderGroup.addView(femaleRadio)
-        voiceCard.addView(genderGroup, marginTop(10))
-
-        val soundSwitch = Switch(this).apply {
-            text = "Wake & Confirmation Sound Effects"
-            setTextColor(Color.WHITE)
-            isChecked = currentProfile.soundEffectsEnabled
-        }
-        voiceCard.addView(soundSwitch, marginTop(8))
-
-        val ownerLockSwitch = Switch(this).apply {
-            text = "Owner-Only Voice Lock"
-            setTextColor(Color.WHITE)
-            isChecked = currentProfile.ownerOnlyVoiceLock
-        }
-        voiceCard.addView(ownerLockSwitch, marginTop(8))
-
-        voiceCard.addView(makeButton("Save & Test Voice", "#0EA5E9") {
-            val newConfig = VoiceProfileConfig(
-                greetingPrefix = greetingInput.text.toString(),
-                gender = if (femaleRadio.isChecked) VoiceGender.FEMALE else VoiceGender.MALE,
-                soundEffectsEnabled = soundSwitch.isChecked,
-                ownerOnlyVoiceLock = ownerLockSwitch.isChecked
-            )
-            profileManager.save(newConfig)
-            profileManager.playCue(SoundCue.CONFIRM)
-            val testLine = profileManager.formatReply("Jarvis voice profile is ready.")
-            speak(testLine)
-            Toast.makeText(this, testLine, Toast.LENGTH_SHORT).show()
-        })
-        container.addView(voiceCard)
-
-        // 3. Unread Inbox Card
-        val inboxCard = makeCard()
-        inboxCard.addView(makeHeading("Unread Mail & Messages", 17f))
-        inboxStatusText = makeSubtext("Grant Notification Access to read Gmail, WhatsApp, and SMS.")
-        inboxCard.addView(inboxStatusText)
-        inboxCard.addView(makeButton("Read Unread Messages Aloud", "#4F46E5") {
-            val unread = AssistantNotificationListenerService.getUnreadMessages()
-            val text = if (unread.isEmpty()) {
-                profileManager.formatReply("You have no unread messages right now.")
-            } else {
-                val preview = unread.take(3).joinToString(". ") {
-                    "From ${it.sender} on ${it.appLabel}: ${it.body}"
-                }
-                profileManager.formatReply("You have ${unread.size} unread messages. $preview")
-            }
-            speak(text)
-            Toast.makeText(this, text, Toast.LENGTH_LONG).show()
-        })
-        container.addView(inboxCard)
-
-        // 4. Permissions & Android Setup Card
-        val permCard = makeCard()
-        permCard.addView(makeHeading("Android Permissions & Services", 17f))
-        permCard.addView(makeButton("Grant Mic, Phone & SMS Permissions", "#334155") {
+    // ==================== VOICE INTERACTION & EXECUTION ====================
+    private fun handleMicButtonClick() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "Pehle Microphone permission allow karein.", Toast.LENGTH_SHORT).show()
             requestCorePermissions()
-        })
-        permCard.addView(makeButton("Set as Default Voice Assistant", "#334155") {
-            openSettingsSafe(Settings.ACTION_VOICE_INPUT_SETTINGS)
-        })
-        permCard.addView(makeButton("Enable Notification Access (Mail/Msg)", "#334155") {
-            openSettingsSafe(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-        })
-        permCard.addView(makeButton("Allow In-App APK Updates", "#334155") {
-            updateManager.openInstallPermissionSettings()
-        })
-        container.addView(permCard)
+            return
+        }
 
-        return rootScroll
-    }
+        if (isListening) {
+            runCatching { speechRecognizer?.stopListening() }
+            isListening = false
+            updateMicButtonState(false, "Stopped listening.")
+            return
+        }
 
-    private fun refreshInboxSummary() {
-        val unread = AssistantNotificationListenerService.getUnreadMessages()
-        inboxStatusText.text = if (unread.isEmpty()) {
-            "0 unread notifications cached. Enable Notification Access below for live Gmail/WhatsApp/SMS reading."
+        val profile = profileManager.load()
+        if (profile.ownerOnlyVoiceLock && voiceVerifier.isEnrolled()) {
+            verifyOwnerThenListen()
         } else {
-            "${unread.size} unread messages ready (latest from ${unread.first().sender} on ${unread.first().appLabel})."
+            startSpeechRecognition()
         }
     }
 
+    private fun verifyOwnerThenListen() {
+        profileManager.playCue(SoundCue.WAKE)
+        updateMicButtonState(true, "Owner Voice Check: Boliye 'Hey Jarvis' (1.6 sec)...")
+        uiScope.launch {
+            when (val capture = voiceRecorder.recordSample(durationMs = 1600)) {
+                is VoiceCaptureResult.Error -> {
+                    updateMicButtonState(false, capture.message)
+                    profileManager.playCue(SoundCue.ERROR)
+                }
+
+                is VoiceCaptureResult.Success -> {
+                    val result = voiceVerifier.verify(capture.pcmSamples)
+                    val pct = (result.similarity * 100).toInt()
+                    if (result.verified) {
+                        updateMicButtonState(true, "Owner verified ($pct%). Ab apna command boliye...")
+                        startSpeechRecognition()
+                    } else {
+                        profileManager.playCue(SoundCue.ERROR)
+                        val rejectMsg = "Sorry, voice match nahi hua ($pct%). Sirf owner ki awaaz se command chalega."
+                        updateMicButtonState(false, rejectMsg)
+                        replyBadgeText.text = "VOICE LOCKED ($pct%)"
+                        replyBodyText.text = rejectMsg
+                        lastSpokenReply = rejectMsg
+                        speak(rejectMsg)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startSpeechRecognition() {
+        val localeTag = profileManager.load().speechLocaleTag
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Boliye — ${profileManager.assistantDisplayName()} sun raha hai...")
+        }
+
+        profileManager.playCue(SoundCue.WAKE)
+
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            launchActivitySpeechFallback(intent)
+            return
+        }
+
+        runCatching {
+            speechRecognizer?.destroy()
+            val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            speechRecognizer = recognizer
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    isListening = true
+                    updateMicButtonState(true, "Sun raha hoon ($localeTag)... abhi boliye!")
+                }
+
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+
+                override fun onEndOfSpeech() {
+                    updateMicButtonState(true, "Processing...")
+                }
+
+                override fun onError(error: Int) {
+                    isListening = false
+                    if (error == SpeechRecognizer.ERROR_CLIENT ||
+                        error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                    ) {
+                        launchActivitySpeechFallback(intent)
+                    } else {
+                        updateMicButtonState(false, "Awaaz clear nahi aayi (code $error). Dobara tap karke boliye.")
+                        profileManager.playCue(SoundCue.ERROR)
+                    }
+                }
+
+                override fun onResults(results: Bundle?) {
+                    isListening = false
+                    updateMicButtonState(false, "Tap mic for next command")
+                    val spoken = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    if (spoken.isNotEmpty()) {
+                        commandInput.setText(spoken)
+                        executeCommand(spoken)
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val partial = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    if (partial.isNotEmpty()) {
+                        micStatusText.text = "Hearing: \"$partial\""
+                    }
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+            isListening = true
+            updateMicButtonState(true, "Listening...")
+            recognizer.startListening(intent)
+        }.onFailure {
+            launchActivitySpeechFallback(intent)
+        }
+    }
+
+    private fun launchActivitySpeechFallback(intent: Intent) {
+        runCatching {
+            isListening = true
+            updateMicButtonState(true, "Opening Google Voice Mic...")
+            speechActivityFallback.launch(intent)
+        }.onFailure {
+            isListening = false
+            updateMicButtonState(false, "Voice recognizer phone me available nahi hai. Neeche type karke chalayein.")
+        }
+    }
+
+    private fun updateMicButtonState(listening: Boolean, status: String) {
+        micStatusText.text = status
+        micButton.text = if (listening) "LISTENING... (TAP TO STOP)" else "TAP TO SPEAK"
+        micButton.background = roundedBox(
+            if (listening) "#DC2626" else "#2563EB",
+            if (listening) "#F87171" else "#60A5FA"
+        )
+    }
+
+    private fun executeCommand(utterance: String) {
+        val result = commandEngine.execute(utterance)
+        profileManager.playCue(if (result.success) SoundCue.CONFIRM else SoundCue.ERROR)
+        replyBadgeText.text = result.statusBadge.uppercase()
+        replyBodyText.text = result.spokenText
+        lastSpokenReply = result.spokenText
+        speak(result.spokenText)
+
+        recentHistory.add(0, utterance to result.spokenText)
+        if (recentHistory.size > 5) recentHistory.removeAt(recentHistory.lastIndex)
+        renderHistory()
+        refreshInboxBanner()
+    }
+
+    private fun renderHistory() {
+        historyContainer.removeAllViews()
+        if (recentHistory.isEmpty()) {
+            historyContainer.addView(makeSubtext("Abhi tak koi command nahi chala."))
+            return
+        }
+        for ((cmd, reply) in recentHistory) {
+            val row = TextView(this).apply {
+                text = "• You: $cmd\n  ${profileManager.assistantDisplayName()}: $reply"
+                textSize = 12f
+                setTextColor(Color.parseColor("#CBD5E1"))
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = roundedBox("#0F172A", "#1E293B")
+                layoutParams = marginTop(6)
+            }
+            historyContainer.addView(row)
+        }
+    }
+
+    // ==================== VOICE ENROLLMENT ACTIONS ====================
+    private fun recordOwnerEnrollmentSample() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "Pehle Microphone permission allow karein.", Toast.LENGTH_SHORT).show()
+            requestCorePermissions()
+            return
+        }
+        val nextNum = (voiceVerifier.enrolledSampleCount() + 1).coerceAtMost(SpeakerVoiceVerifier.REQUIRED_SAMPLES)
+        recordSampleBtn.isEnabled = false
+        enrollmentProgressBar.visibility = View.VISIBLE
+        enrollmentProgressBar.progress = 0
+        enrollmentStatusText.text = "Recording Sample $nextNum/3... Boliye: 'Hey Jarvis, Yes Boss'"
+        profileManager.playCue(SoundCue.WAKE)
+
+        uiScope.launch {
+            val res = voiceRecorder.recordSample(durationMs = 2200) { pct ->
+                runOnUiThread { enrollmentProgressBar.progress = pct }
+            }
+            recordSampleBtn.isEnabled = true
+            enrollmentProgressBar.visibility = View.GONE
+            when (res) {
+                is VoiceCaptureResult.Error -> {
+                    profileManager.playCue(SoundCue.ERROR)
+                    enrollmentStatusText.text = res.message
+                }
+
+                is VoiceCaptureResult.Success -> {
+                    val count = voiceVerifier.enrollSample(res.pcmSamples)
+                    profileManager.playCue(SoundCue.CONFIRM)
+                    refreshEnrollmentUi()
+                    if (count >= SpeakerVoiceVerifier.REQUIRED_SAMPLES) {
+                        val msg = profileManager.formatReply("Aapki awaaz 3 samples ke saath save ho gayi hai. Ab aap Owner Voice Lock ON kar sakte hain.")
+                        speak(msg)
+                    } else {
+                        Toast.makeText(this@SetupActivity, "Sample $count/3 saved! Next sample record karein.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun testOwnerVoiceVerification() {
+        if (!voiceVerifier.isEnrolled()) {
+            Toast.makeText(this, "Pehle 3 voice samples record karein.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        testVoiceMatchBtn.isEnabled = false
+        enrollmentProgressBar.visibility = View.VISIBLE
+        enrollmentProgressBar.progress = 0
+        enrollmentStatusText.text = "Testing voice... Boliye: 'Hey Jarvis'"
+        profileManager.playCue(SoundCue.WAKE)
+
+        uiScope.launch {
+            val res = voiceRecorder.recordSample(durationMs = 1800) { pct ->
+                runOnUiThread { enrollmentProgressBar.progress = pct }
+            }
+            testVoiceMatchBtn.isEnabled = true
+            enrollmentProgressBar.visibility = View.GONE
+            when (res) {
+                is VoiceCaptureResult.Error -> {
+                    enrollmentStatusText.text = res.message
+                }
+
+                is VoiceCaptureResult.Success -> {
+                    val match = voiceVerifier.verify(res.pcmSamples)
+                    val pct = (match.similarity * 100).toInt()
+                    if (match.verified) {
+                        profileManager.playCue(SoundCue.CONFIRM)
+                        enrollmentStatusText.text = "MATCHED! Owner Voice Verified ($pct%)"
+                        speak(profileManager.formatReply("Aapki awaaz match ho gayi hai, $pct percent score."))
+                    } else {
+                        profileManager.playCue(SoundCue.ERROR)
+                        enrollmentStatusText.text = "REJECTED! Voice mismatch ($pct% < 80%)"
+                        speak("Voice match nahi hua, $pct percent.")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun saveVoiceProfileFromUi(speakConfirmation: Boolean) {
+        val newConfig = VoiceProfileConfig(
+            greetingPrefix = greetingInput.text.toString(),
+            gender = selectedGender,
+            speechLocaleTag = selectedLocaleTag,
+            soundEffectsEnabled = soundFxSwitch.isChecked,
+            ownerOnlyVoiceLock = ownerLockSwitch.isChecked && voiceVerifier.isEnrolled()
+        )
+        profileManager.save(newConfig)
+        refreshHeaderSummary()
+        if (speakConfirmation) {
+            profileManager.playCue(SoundCue.CONFIRM)
+            val line = profileManager.formatReply(
+                "Main ${profileManager.assistantDisplayName()} hoon. Aapka greeting aur voice setup save ho gaya hai."
+            )
+            speak(line)
+            Toast.makeText(this, line, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun updateVoiceChoiceButtons() {
+        val maleActive = selectedGender == VoiceGender.MALE
+        maleBtn.background = roundedBox(if (maleActive) "#2563EB" else "#1E293B", if (maleActive) "#60A5FA" else "#334155")
+        femaleBtn.background = roundedBox(if (!maleActive) "#DB2777" else "#1E293B", if (!maleActive) "#F472B6" else "#334155")
+
+        val langs = listOf(
+            "en-IN" to langHinglishBtn,
+            "hi-IN" to langHindiBtn,
+            "en-US" to langEnglishBtn
+        )
+        for ((tag, btn) in langs) {
+            val active = selectedLocaleTag == tag
+            btn.background = roundedBox(if (active) "#0284C7" else "#1E293B", if (active) "#38BDF8" else "#334155")
+        }
+    }
+
+    private fun refreshEnrollmentUi() {
+        val count = voiceVerifier.enrolledSampleCount()
+        val req = SpeakerVoiceVerifier.REQUIRED_SAMPLES
+        if (count >= req) {
+            enrollmentStatusText.text = "Owner Voiceprint Enrolled ($count/$req Ready)"
+            enrollmentStatusText.setTextColor(Color.parseColor("#4ADE80"))
+            recordSampleBtn.text = "Re-record Voice Sample ($count/$req)"
+        } else {
+            enrollmentStatusText.text = "Enrolled Samples: $count / $req (Record ${req - count} more)"
+            enrollmentStatusText.setTextColor(Color.parseColor("#38BDF8"))
+            recordSampleBtn.text = "Record My Voice Sample (${count + 1}/$req)"
+        }
+    }
+
+    // ==================== STATUS REFRESH & PERMISSIONS ====================
+    private fun refreshAllDynamicStatuses() {
+        refreshHeaderSummary()
+        refreshInboxBanner()
+        refreshCustomRulesButton()
+        refreshEnrollmentUi()
+        refreshPermissionBadges()
+        renderHistory()
+    }
+
+    private fun refreshCustomRulesButton() {
+        val rules = customTriggerStore.loadRules()
+        val activeCount = rules.count { it.enabled }
+        customRulesButton.text = "Custom Voice Rules ($activeCount active / ${rules.size})"
+    }
+
+    private fun showCustomRulesManagerDialog() {
+        val rules = customTriggerStore.loadRules()
+        val labels = if (rules.isEmpty()) {
+            arrayOf("No custom rules yet — tap 'Add New Rule' below")
+        } else {
+            rules.map { r ->
+                val stateTag = if (r.enabled) "ON" else "OFF"
+                "[$stateTag] ${r.name}\n\"${r.triggers.joinToString(", ")}\" -> ${customTriggerStore.describeAction(r)}"
+            }.toTypedArray()
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Custom Voice Trigger Rules (${rules.size})")
+            .setItems(labels) { _, which ->
+                if (rules.isEmpty() || which !in rules.indices) return@setItems
+                showRuleActionsDialog(rules[which])
+            }
+            .setPositiveButton("Add New Rule") { _, _ ->
+                showAddCustomRuleDialog()
+            }
+            .setNeutralButton("Restore Starters") { _, _ ->
+                customTriggerStore.restoreStarterRules()
+                refreshCustomRulesButton()
+                Toast.makeText(this, "Starter Hinglish/English rules restored.", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showRuleActionsDialog(rule: CustomTriggerRule) {
+        val toggleLabel = if (rule.enabled) "Pause Rule" else "Enable Rule"
+        val options = arrayOf("Test Trigger Now", toggleLabel, "Delete Rule")
+        AlertDialog.Builder(this)
+            .setTitle(rule.name)
+            .setItems(options) { _, idx ->
+                when (idx) {
+                    0 -> {
+                        val phrase = rule.triggers.firstOrNull().orEmpty()
+                        if (phrase.isNotEmpty()) {
+                            commandInput.setText(phrase)
+                            executeCommand(phrase)
+                        }
+                    }
+                    1 -> {
+                        customTriggerStore.toggleRule(rule.id)
+                        refreshCustomRulesButton()
+                        showCustomRulesManagerDialog()
+                    }
+                    2 -> {
+                        customTriggerStore.deleteRule(rule.id)
+                        refreshCustomRulesButton()
+                        showCustomRulesManagerDialog()
+                    }
+                }
+            }
+            .setNegativeButton("Back") { _, _ -> showCustomRulesManagerDialog() }
+            .show()
+    }
+
+    private fun showAddCustomRuleDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(6))
+        }
+        val nameInput = EditText(this).apply {
+            hint = "Rule name (e.g. Office Focus Mode)"
+        }
+        val triggersInput = EditText(this).apply {
+            hint = "Hinglish/English triggers (comma separated)"
+        }
+        val actionKinds = listOf(
+            "speak_reply" to "Speak Custom Reply",
+            "run_command" to "Run Jarvis Command",
+            "send_whatsapp" to "Send WhatsApp Message",
+            "send_sms" to "Send SMS Text",
+            "call_contact" to "Call Contact",
+            "set_alarm" to "Set Alarm (HH:mm)",
+            "open_app" to "Open App",
+            "media_control" to "Media Control (play/pause/next)"
+        )
+        val actionSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@SetupActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                actionKinds.map { it.second }
+            )
+        }
+        val primaryInput = EditText(this).apply {
+            hint = "Reply text / Command / Contact / App / Alarm time"
+        }
+        val secondaryInput = EditText(this).apply {
+            hint = "Message body (only for WhatsApp / SMS)"
+        }
+        container.addView(nameInput)
+        container.addView(triggersInput)
+        container.addView(actionSpinner)
+        container.addView(primaryInput)
+        container.addView(secondaryInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("Create Custom Voice Rule")
+            .setView(container)
+            .setPositiveButton("Save Rule") { _, _ ->
+                val ruleName = nameInput.text.toString().trim()
+                val triggers = CustomTriggerStore.parseTriggerInput(triggersInput.text.toString())
+                val selectedKind = actionKinds.getOrNull(actionSpinner.selectedItemPosition)?.first ?: "speak_reply"
+                val primary = primaryInput.text.toString().trim()
+                val secondary = secondaryInput.text.toString().trim()
+
+                if (ruleName.isEmpty() || triggers.isEmpty() || primary.isEmpty()) {
+                    Toast.makeText(
+                        this,
+                        "Name, kam se kam ek trigger phrase, aur action details zaroori hain.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setPositiveButton
+                }
+
+                val newRule = CustomTriggerRule(
+                    id = "rule-${System.currentTimeMillis()}",
+                    name = ruleName,
+                    triggers = triggers,
+                    matchMode = "contains",
+                    actionKind = selectedKind,
+                    payloadPrimary = primary,
+                    payloadSecondary = secondary,
+                    enabled = true
+                )
+                customTriggerStore.saveRule(newRule)
+                refreshCustomRulesButton()
+                Toast.makeText(this, "Saved custom rule: $ruleName", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun refreshHeaderSummary() {
+        val cfg = profileManager.load()
+        val lockStr = if (cfg.ownerOnlyVoiceLock) "Owner Lock ON" else "All Voices"
+        headerTitleText.text = "${profileManager.assistantDisplayName()} Voice Assistant"
+        headerSubtitleText.text = "v${BuildConfig.VERSION_NAME} • \"${cfg.greetingPrefix}\" • $lockStr"
+    }
+
+    private fun refreshInboxBanner() {
+        val unread = AssistantNotificationListenerService.getUnreadMessages()
+        inboxBannerText.text = if (unread.isEmpty()) {
+            "0 unread notifications cached. Setup tab me Notification Access ON karein."
+        } else {
+            "${unread.size} unread notifications ready — latest from ${unread.first().sender} (${unread.first().appLabel})."
+        }
+    }
+
+    private fun refreshPermissionBadges() {
+        setBadge(permMicStatus, hasPerm(Manifest.permission.RECORD_AUDIO))
+        setBadge(permPhoneStatus, hasPerm(Manifest.permission.READ_CONTACTS) && hasPerm(Manifest.permission.CALL_PHONE))
+        setBadge(permSmsStatus, hasPerm(Manifest.permission.SEND_SMS))
+        setBadge(permNotifAccessStatus, isNotificationListenerEnabled())
+        setBadge(permInstallStatus, updateManager.canInstallPackages())
+    }
+
+    private fun setBadge(view: TextView, granted: Boolean) {
+        view.text = if (granted) "READY" else "TAP TO ENABLE"
+        view.setTextColor(if (granted) Color.parseColor("#4ADE80") else Color.parseColor("#FBBF24"))
+    }
+
+    private fun hasPerm(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun isNotificationListenerEnabled(): Boolean {
+        val flat = Settings.Secure.getString(contentResolver, "enabled_notification_listeners").orEmpty()
+        return flat.contains(packageName)
+    }
+
+    private fun requestCorePermissions() {
+        val perms = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.SEND_SMS
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val missing = perms.filter { !hasPerm(it) }
+        if (missing.isEmpty()) {
+            Toast.makeText(this, "Saari runtime permissions already granted hain!", Toast.LENGTH_SHORT).show()
+        } else {
+            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
+        }
+    }
+
+    private fun openSettingsSafe(action: String) {
+        runCatching { startActivity(Intent(action)) }.onFailure {
+            startActivity(Intent(Settings.ACTION_SETTINGS))
+        }
+    }
+
+    // ==================== AUTO-UPDATE ====================
     private fun checkUpdates(autoShowDialog: Boolean) {
         updateStatusText.text = "Checking GitHub Releases..."
         uiScope.launch {
@@ -258,7 +1239,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     latestAvailableManifest = null
                     installNowButton.visibility = View.GONE
                     updateStatusText.text =
-                        "You are up to date on v${result.currentVersionName} (build ${result.currentVersionCode})."
+                        "App latest version v${result.currentVersionName} (build ${result.currentVersionCode}) par up to date hai."
                 }
 
                 is UpdateCheckResult.Error -> {
@@ -270,9 +1251,10 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun showUpdateDialog(manifest: ReleaseManifest) {
         AlertDialog.Builder(this)
-            .setTitle("Update Available: v${manifest.versionName}")
-            .setMessage("${manifest.releaseNotes}\n\nTap Install Now to download and update directly from GitHub.")
+            .setTitle("New Update Available: v${manifest.versionName}")
+            .setMessage("${manifest.releaseNotes}\n\nInstall Now par tap karein aur app yahin se update ho jayega.")
             .setPositiveButton("Install Now") { _, _ ->
+                selectTab(AppTab.UPDATES)
                 startDownloadAndInstall(manifest)
             }
             .setNegativeButton("Later", null)
@@ -283,7 +1265,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (!updateManager.canInstallPackages()) {
             Toast.makeText(
                 this,
-                "Please enable 'Allow from this source' for Jarvis, then tap Install again.",
+                "Pehle 'Allow from this source' ON karein, phir dobara Install dabayein.",
                 Toast.LENGTH_LONG
             ).show()
             updateManager.openInstallPermissionSettings()
@@ -303,7 +1285,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         updateStatusText.text = "Downloading v${manifest.versionName}... $pct%"
                     }
                 }
-                updateStatusText.text = "Verified SHA-256. Launching Android installer..."
+                updateStatusText.text = "SHA-256 Verified. Opening Android installer..."
                 updateManager.launchApkInstaller(apkFile)
             } catch (ex: Exception) {
                 updateStatusText.text = "Update failed: ${ex.localizedMessage}"
@@ -314,33 +1296,6 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun requestCorePermissions() {
-        val perms = mutableListOf(
-            Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.CALL_PHONE,
-            Manifest.permission.READ_CONTACTS,
-            Manifest.permission.READ_CALL_LOG,
-            Manifest.permission.SEND_SMS
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            perms.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        val missing = perms.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isEmpty()) {
-            Toast.makeText(this, "All runtime permissions already granted.", Toast.LENGTH_SHORT).show()
-        } else {
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
-        }
-    }
-
-    private fun openSettingsSafe(action: String) {
-        runCatching { startActivity(Intent(action)) }.onFailure {
-            startActivity(Intent(Settings.ACTION_SETTINGS))
-        }
-    }
-
     private fun speak(text: String) {
         val engine = tts ?: return
         if (!ttsReady) return
@@ -348,11 +1303,17 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "jarvis_setup_tts")
     }
 
+    // ==================== UI BUILDER HELPERS ====================
+    private fun makeTabContainer(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(10), dp(16), dp(28))
+    }
+
     private fun makeCard(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(16), dp(16), dp(16), dp(16))
+        setPadding(dp(16), dp(15), dp(16), dp(15))
         background = roundedBox("#111827", "#1F2937")
-        layoutParams = marginTop(16)
+        layoutParams = marginTop(12)
     }
 
     private fun makeHeading(text: String, sp: Float): TextView = TextView(this).apply {
@@ -366,7 +1327,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         this.text = text
         textSize = 13f
         setTextColor(Color.parseColor("#CBD5E1"))
-        layoutParams = marginTop(6)
+        layoutParams = marginTop(5)
     }
 
     private fun makeButton(label: String, colorHex: String, onClick: () -> Unit): Button = Button(this).apply {
@@ -376,6 +1337,85 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         background = roundedBox(colorHex, colorHex)
         layoutParams = marginTop(10)
         setOnClickListener { onClick() }
+    }
+
+    private fun makeSmallButton(label: String, colorHex: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        textSize = 12f
+        isAllCaps = false
+        setTextColor(Color.WHITE)
+        setPadding(dp(10), dp(10), dp(10), dp(10))
+        background = roundedBox(colorHex, "#334155")
+        setOnClickListener { onClick() }
+    }
+
+    private fun makeWeightedBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        textSize = 12f
+        isAllCaps = false
+        setTextColor(Color.WHITE)
+        setPadding(dp(6), dp(8), dp(6), dp(8))
+        background = roundedBox("#1E293B", "#334155")
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(3)
+            marginEnd = dp(3)
+        }
+        setOnClickListener { onClick() }
+    }
+
+    private fun makeTwoColumnRow(left: Button, right: Button): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        layoutParams = marginTop(8)
+        left.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(4)
+        }
+        right.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(4)
+        }
+        addView(left)
+        addView(right)
+    }
+
+    private fun addPermissionRow(
+        parent: LinearLayout,
+        title: String,
+        subtitle: String,
+        onTap: () -> Unit
+    ): TextView {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = roundedBox("#0F172A", "#1E293B")
+            layoutParams = marginTop(8)
+            setOnClickListener { onTap() }
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(TextView(this).apply {
+            text = title
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        textCol.addView(TextView(this).apply {
+            text = subtitle
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+        })
+        val statusBadge = TextView(this).apply {
+            text = "TAP"
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FBBF24"))
+            setPadding(dp(8), 0, 0, 0)
+        }
+        row.addView(textCol)
+        row.addView(statusBadge)
+        parent.addView(row)
+        return statusBadge
     }
 
     private fun roundedBox(fillHex: String, strokeHex: String): GradientDrawable = GradientDrawable().apply {

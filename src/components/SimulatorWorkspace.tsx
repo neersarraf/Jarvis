@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import {
   BellPlus,
+  BookOpen,
   Mic,
   MicOff,
   Pause,
@@ -13,6 +14,7 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  Wand2,
 } from 'lucide-react';
 import type {
   ActionResult,
@@ -35,10 +37,13 @@ import type {
   ReleaseManifest,
   UpdateInstallPhase,
 } from '../engine/updateManager';
+import type { CustomVoiceRule } from '../engine/customRules';
 import { QUICK_COMMANDS } from '../engine/seedData';
 import { PhoneEmulator, type PhoneScreenState } from './PhoneEmulator';
 import { VoiceSetupPanel } from './VoiceSetupPanel';
 import { AutoUpdatePanel } from './AutoUpdatePanel';
+import { VoiceCommandReferenceCard } from './VoiceCommandReferenceCard';
+import { CustomRulesModal } from './CustomRulesModal';
 
 export type AssistantBrainMode = 'gemini' | 'local';
 export type SpeechLocale = 'en-IN' | 'hi-IN' | 'en-US';
@@ -124,6 +129,12 @@ interface SimulatorWorkspaceProps {
   onGrantUnknownSourcesAndInstall: () => void;
   onDismissUpdatePrompt: () => void;
   onOpenKotlinUpdaterCode: () => void;
+  customRules: CustomVoiceRule[];
+  onSaveCustomRule: (rule: CustomVoiceRule) => void;
+  onToggleCustomRule: (id: string) => void;
+  onDeleteCustomRule: (id: string) => void;
+  onRestoreStarterRules: () => void;
+  onImportCustomRules: (imported: CustomVoiceRule[]) => void;
 }
 
 type InspectorTab = 'trace' | 'voice' | 'updates' | 'inbox' | 'utilities' | 'contacts' | 'apps';
@@ -198,9 +209,16 @@ export function SimulatorWorkspace({
   onGrantUnknownSourcesAndInstall,
   onDismissUpdatePrompt,
   onOpenKotlinUpdaterCode,
+  customRules,
+  onSaveCustomRule,
+  onToggleCustomRule,
+  onDeleteCustomRule,
+  onRestoreStarterRules,
+  onImportCustomRules,
 }: SimulatorWorkspaceProps) {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('trace');
   const [inboxFilter, setInboxFilter] = useState<InboxFilter>('all');
+  const [isCustomRulesOpen, setIsCustomRulesOpen] = useState(false);
 
   // New simulated notification state
   const [simChannel, setSimChannel] = useState<Exclude<InboxChannel, 'missed_call'>>('gmail');
@@ -350,6 +368,33 @@ export function SimulatorWorkspace({
               >
                 <SlidersHorizontal className="h-3.5 w-3.5 text-emerald-700" />
                 <span>Voice Setup</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsCustomRulesOpen(true)}
+                className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <Wand2 className="h-3.5 w-3.5 text-emerald-700" />
+                <span>
+                  Custom Rules
+                  {customRules.filter((r) => r.enabled).length > 0
+                    ? ` (${customRules.filter((r) => r.enabled).length})`
+                    : ''}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  document
+                    .getElementById('voice-command-reference')
+                    ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }}
+                className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <BookOpen className="h-3.5 w-3.5 text-emerald-700" />
+                <span>Command Guide</span>
               </button>
             </div>
           </div>
@@ -1189,6 +1234,27 @@ export function SimulatorWorkspace({
             )}
           </div>
         </section>
+
+        {/* Dedicated Hinglish & English Voice Command Reference Card */}
+        <VoiceCommandReferenceCard
+          assistantName={voiceProfile.assistantName}
+          isThinking={isThinking}
+          customRules={customRules}
+          customRuleCount={customRules.filter((r) => r.enabled).length}
+          onOpenCustomRules={() => setIsCustomRulesOpen(true)}
+          onRunTrigger={(utterance) => {
+            onCommandInputChange(utterance);
+            onSubmitCommand(utterance);
+          }}
+          onFillTrigger={(utterance) => {
+            onCommandInputChange(utterance);
+            const input = document.getElementById('voice-command-input');
+            if (input instanceof HTMLInputElement) {
+              input.focus();
+              input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+          }}
+        />
       </div>
 
       {/* Right Column: Interactive Android Device Frame */}
@@ -1233,6 +1299,24 @@ export function SimulatorWorkspace({
           onDismissUpdatePrompt={onDismissUpdatePrompt}
         />
       </div>
+
+      <CustomRulesModal
+        isOpen={isCustomRulesOpen}
+        assistantName={voiceProfile.assistantName}
+        rules={customRules}
+        contacts={contacts}
+        installedApps={installedApps}
+        onClose={() => setIsCustomRulesOpen(false)}
+        onSaveRule={onSaveCustomRule}
+        onToggleRule={onToggleCustomRule}
+        onDeleteRule={onDeleteCustomRule}
+        onRestoreStarterRules={onRestoreStarterRules}
+        onImportRules={onImportCustomRules}
+        onTestTrigger={(triggerPhrase) => {
+          onCommandInputChange(triggerPhrase);
+          onSubmitCommand(triggerPhrase);
+        }}
+      />
     </div>
   );
 }

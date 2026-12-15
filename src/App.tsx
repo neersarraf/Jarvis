@@ -45,6 +45,12 @@ import {
   type ReleaseManifest,
   type UpdateInstallPhase,
 } from './engine/updateManager';
+import {
+  customRuleToVoiceCommand,
+  matchCustomVoiceRule,
+  SEED_CUSTOM_RULES,
+  type CustomVoiceRule,
+} from './engine/customRules';
 import { converseWithJarvis } from './services/jarvisApi';
 import { captureMicrophoneVoiceVector, playAssistantChime } from './services/soundEffects';
 import { buildZipArchive } from './utils/zipBuilder';
@@ -71,6 +77,7 @@ const STORAGE_KEYS = {
   updateConfig: 'voiceassist_update_config_v1',
   installedVersion: 'voiceassist_installed_version_v1',
   latestRelease: 'voiceassist_latest_release_v1',
+  customRules: 'voiceassist_custom_rules_v1',
 };
 
 interface BrowserSpeechRecognition {
@@ -138,6 +145,9 @@ export default function App() {
   const [latestRelease, setLatestRelease] = useState<ReleaseManifest | null>(() =>
     loadFromStorage<ReleaseManifest | null>(STORAGE_KEYS.latestRelease, null)
   );
+  const [customRules, setCustomRules] = useState<CustomVoiceRule[]>(() =>
+    loadFromStorage<CustomVoiceRule[]>(STORAGE_KEYS.customRules, SEED_CUSTOM_RULES)
+  );
   const [updatePhase, setUpdatePhase] = useState<UpdateInstallPhase>('idle');
   const [ciStageIndex, setCiStageIndex] = useState(0);
   const [updateDownloadProgress, setUpdateDownloadProgress] = useState(0);
@@ -185,6 +195,7 @@ export default function App() {
       window.localStorage.setItem(STORAGE_KEYS.updateConfig, JSON.stringify(updateConfig));
       window.localStorage.setItem(STORAGE_KEYS.installedVersion, JSON.stringify(installedVersion));
       window.localStorage.setItem(STORAGE_KEYS.latestRelease, JSON.stringify(latestRelease));
+      window.localStorage.setItem(STORAGE_KEYS.customRules, JSON.stringify(customRules));
     } catch {
       // Ignore storage quota issues
     }
@@ -199,6 +210,7 @@ export default function App() {
     updateConfig,
     installedVersion,
     latestRelease,
+    customRules,
   ]);
 
   useEffect(() => {
@@ -636,6 +648,38 @@ export default function App() {
         return;
       }
 
+      // Check user-defined custom Hinglish/English voice trigger rules before standard routing
+      const customMatch = matchCustomVoiceRule(utterance, customRules);
+      if (customMatch) {
+        const mapped = customRuleToVoiceCommand(customMatch.rule);
+        const result = dispatchVoiceCommand(
+          mapped.command,
+          {
+            lockMode: effectiveLockMode,
+            allowLockedCalls,
+            allowLockedSms,
+            allowLockedNotifications,
+            isConfirmed: Boolean(opts?.confirmed),
+            permissions,
+          },
+          snapshot,
+          mapped.overrideSpokenReply
+        );
+        const withRuleStep: ActionResult = {
+          ...result,
+          steps: [
+            {
+              stage: 'CustomRuleMatcher',
+              outcome: 'pass',
+              detail: `Matched custom rule "${customMatch.rule.name}" via trigger "${customMatch.matchedTrigger}".`,
+            },
+            ...result.steps,
+          ],
+        };
+        applyDispatchedResult(utterance, attachSpeakerStep(withRuleStep), effectiveLockMode, 'local');
+        return;
+      }
+
       if (brainMode === 'local' || opts?.forceLocal) {
         const result = dispatchVoiceCommand(
           localQuickParse,
@@ -745,6 +789,7 @@ export default function App() {
       applyDispatchedResult,
       brainMode,
       contacts,
+      customRules,
       inbox,
       lockMode,
       logs,
@@ -816,16 +861,18 @@ export default function App() {
     setScreenState({ view: 'idle' });
     setActiveOverlay({
       statusLabel:
-        lockMode === 'unlocked'
-          ? `${voiceProfile.assistantName} Ready`
-          : `Keyguard ${voiceProfile.assistantName} Session Ready`,
+        lockMode === 'direct_boot'
+          ? 'Direct Boot Blocked'
+          : lockMode === 'unlocked'
+            ? `${voiceProfile.assistantName} Listening`
+            : `Keyguard ${voiceProfile.assistantName} Listening`,
       transcript: greetingLine,
       spokenResponse:
         lockMode === 'direct_boot'
           ? 'Direct Boot active: pehle ek baar phone unlock kijiye.'
           : 'Try "Morning briefing sunao", "Unread mails padho", ya "Call Mom".',
       result: null,
-      isListening: false,
+      isListening: lockMode !== 'direct_boot',
     });
   };
 
@@ -886,6 +933,45 @@ export default function App() {
     };
     setContacts((prev) => [record, ...prev]);
   };
+
+  const handleSaveCustomRule = useCallback((rule: CustomVoiceRule) => {
+    setCustomRules((prev) => {
+      const idx = prev.findIndex((r) => r.id === rule.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = rule;
+        return next;
+      }
+      return [rule, ...prev];
+    });
+  }, []);
+
+  const handleToggleCustomRule = useCallback((id: string) => {
+    setCustomRules((prev) => prev.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)));
+  }, []);
+
+  const handleDeleteCustomRule = useCallback((id: string) => {
+    setCustomRules((prev) => prev.filter((r) => r.id !== id));
+  }, []);
+
+  const handleRestoreStarterRules = useCallback(() => {
+    setCustomRules(SEED_CUSTOM_RULES);
+  }, []);
+
+  const handleImportCustomRules = useCallback((imported: CustomVoiceRule[]) => {
+    setCustomRules((prev) => {
+      const merged = new Map<string, CustomVoiceRule>();
+      for (const rule of imported) {
+        merged.set(rule.id, rule);
+      }
+      for (const existing of prev) {
+        if (!merged.has(existing.id)) {
+          merged.set(existing.id, existing);
+        }
+      }
+      return Array.from(merged.values());
+    });
+  }, []);
 
   const clearUpdateTimers = useCallback(() => {
     updateTimersRef.current.forEach((id) => window.clearTimeout(id));
@@ -1195,6 +1281,10 @@ export default function App() {
                 activeOverlay={activeOverlay}
                 onTriggerAssist={handleTriggerAssist}
                 onDismissOverlay={() => {
+                  if (isListeningMic) {
+                    recognitionRef.current?.stop();
+                    setIsListeningMic(false);
+                  }
                   setActiveOverlay(null);
                   setPendingConfirmCommand(null);
                 }}
@@ -1264,6 +1354,12 @@ export default function App() {
                 onGrantUnknownSourcesAndInstall={handleGrantUnknownSourcesAndInstall}
                 onDismissUpdatePrompt={() => setUpdatePhase('idle')}
                 onOpenKotlinUpdaterCode={() => setActiveView('source')}
+                customRules={customRules}
+                onSaveCustomRule={handleSaveCustomRule}
+                onToggleCustomRule={handleToggleCustomRule}
+                onDeleteCustomRule={handleDeleteCustomRule}
+                onRestoreStarterRules={handleRestoreStarterRules}
+                onImportCustomRules={handleImportCustomRules}
               />
             )}
 

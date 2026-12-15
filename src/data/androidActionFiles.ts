@@ -42,6 +42,144 @@ class CommandParser {
 }`,
   },
   {
+    id: 'custom-trigger-store',
+    path: 'app/src/main/java/com/voiceassist/jarvis/engine/CustomTriggerStore.kt',
+    group: 'NLU & Dispatch',
+    language: 'kotlin',
+    summary: 'SharedPreferences-backed Hinglish & English custom voice trigger matcher supporting exact/contains rules, wake-word stripping, and custom action routing.',
+    privilegeNote: 'User-Authorized',
+    content: `package com.voiceassist.jarvis.engine
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+
+data class CustomTriggerRule(
+    val id: String,
+    val name: String,
+    val triggers: List<String>,
+    val matchMode: String = "contains",
+    val actionKind: String = "speak_reply",
+    val payloadPrimary: String = "",
+    val payloadSecondary: String = "",
+    val enabled: Boolean = true
+)
+
+data class CustomTriggerMatch(
+    val rule: CustomTriggerRule,
+    val matchedTrigger: String
+)
+
+class CustomTriggerStore(context: Context) {
+    private val prefs = context.getSharedPreferences("jarvis_custom_voice_rules", Context.MODE_PRIVATE)
+
+    fun loadRules(): List<CustomTriggerRule> {
+        val raw = prefs.getString("rules_json", null)
+        if (raw.isNullOrBlank()) {
+            val defaults = defaultStarterRules()
+            saveAll(defaults)
+            return defaults
+        }
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val trigArr = obj.optJSONArray("triggers") ?: JSONArray()
+                    val triggers = (0 until trigArr.length()).mapNotNull { j ->
+                        trigArr.optString(j).trim().takeIf { it.isNotEmpty() }
+                    }
+                    if (triggers.isEmpty()) continue
+                    add(
+                        CustomTriggerRule(
+                            id = obj.optString("id", "rule-$i"),
+                            name = obj.optString("name", "Custom Rule"),
+                            triggers = triggers,
+                            matchMode = obj.optString("matchMode", "contains"),
+                            actionKind = obj.optString("actionKind", "speak_reply"),
+                            payloadPrimary = obj.optString("payloadPrimary", ""),
+                            payloadSecondary = obj.optString("payloadSecondary", ""),
+                            enabled = obj.optBoolean("enabled", true)
+                        )
+                    )
+                }
+            }
+        }.getOrElse { defaultStarterRules() }
+    }
+
+    fun match(rawUtterance: String): CustomTriggerMatch? {
+        val normalized = normalizePhrase(rawUtterance)
+        if (normalized.isEmpty()) return null
+        var bestExact: Pair<CustomTriggerMatch, Int>? = null
+        var bestContains: Pair<CustomTriggerMatch, Int>? = null
+
+        for (rule in loadRules()) {
+            if (!rule.enabled) continue
+            for (trigger in rule.triggers) {
+                val normTrigger = normalizePhrase(trigger)
+                if (normTrigger.isEmpty()) continue
+                if (normalized == normTrigger) {
+                    if (bestExact == null || normTrigger.length > bestExact.second) {
+                        bestExact = CustomTriggerMatch(rule, trigger) to normTrigger.length
+                    }
+                } else if (rule.matchMode == "contains" && normalized.contains(normTrigger)) {
+                    if (bestContains == null || normTrigger.length > bestContains.second) {
+                        bestContains = CustomTriggerMatch(rule, trigger) to normTrigger.length
+                    }
+                }
+            }
+        }
+        return bestExact?.first ?: bestContains?.first
+    }
+
+    private fun saveAll(rules: List<CustomTriggerRule>) {
+        val arr = JSONArray()
+        for (rule in rules) {
+            val trigArr = JSONArray().apply { rule.triggers.forEach { put(it) } }
+            arr.put(
+                JSONObject()
+                    .put("id", rule.id)
+                    .put("name", rule.name)
+                    .put("triggers", trigArr)
+                    .put("matchMode", rule.matchMode)
+                    .put("actionKind", rule.actionKind)
+                    .put("payloadPrimary", rule.payloadPrimary)
+                    .put("payloadSecondary", rule.payloadSecondary)
+                    .put("enabled", rule.enabled)
+            )
+        }
+        prefs.edit().putString("rules_json", arr.toString()).apply()
+    }
+
+    companion object {
+        private val WAKE_RX = Regex("^(?:hey\\\\s+|ok\\\\s+|hello\\\\s+)?(?:jarvis|friday|bhai|suno)[,\\\\s]+", RegexOption.IGNORE_CASE)
+
+        fun normalizePhrase(input: String): String =
+            input.trim().replace(WAKE_RX, "").replace(Regex("[.,!?;:'\\"]"), " ")
+                .replace(Regex("\\\\s+"), " ").trim().lowercase(Locale.ROOT)
+
+        fun defaultStarterRules(): List<CustomTriggerRule> = listOf(
+            CustomTriggerRule(
+                id = "rule-seed-morning",
+                name = "Subah Start Routine",
+                triggers = listOf("Subah ho gayi", "Start my day"),
+                actionKind = "run_command",
+                payloadPrimary = "Morning briefing sunao"
+            ),
+            CustomTriggerRule(
+                id = "rule-seed-home",
+                name = "Reached Home Ping",
+                triggers = listOf("Ghar pahunch gaya", "I reached home"),
+                actionKind = "send_whatsapp",
+                payloadPrimary = "Mom",
+                payloadSecondary = "Ghar pahunch gaya safely!"
+            )
+        )
+    }
+}`,
+  },
+  {
     id: 'dispatcher',
     path: 'app/src/main/java/com/voiceassist/app/action/CommandDispatcher.kt',
     group: 'NLU & Dispatch',

@@ -166,3 +166,61 @@ export async function captureMicrophoneVoiceVector(
     rafId = requestAnimationFrame(sampleFrame);
   });
 }
+
+/**
+ * Opens a live Web Audio AnalyserNode stream on the browser microphone and invokes
+ * `onFrequencyFrame` on every animation frame. Returns an idempotent stop/cleanup handle.
+ */
+export async function startLiveMicrophoneAnalyser(
+  onFrequencyFrame: (freqBins: Uint8Array) => void
+): Promise<() => void> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Microphone stream API is unavailable.');
+  }
+
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
+  });
+
+  const ctx = getAudioContext();
+  if (!ctx) {
+    stream.getTracks().forEach((t) => t.stop());
+    throw new Error('Web Audio API is unavailable.');
+  }
+
+  const source = ctx.createMediaStreamSource(stream);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 256;
+  analyser.smoothingTimeConstant = 0.65;
+  source.connect(analyser);
+
+  const freqBins = new Uint8Array(analyser.frequencyBinCount);
+  let rafId = 0;
+  let stopped = false;
+
+  const tick = () => {
+    if (stopped) return;
+    analyser.getByteFrequencyData(freqBins);
+    onFrequencyFrame(freqBins);
+    rafId = requestAnimationFrame(tick);
+  };
+
+  rafId = requestAnimationFrame(tick);
+
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    cancelAnimationFrame(rafId);
+    try {
+      source.disconnect();
+    } catch {
+      // Ignore disconnect errors if node already torn down
+    }
+    stream.getTracks().forEach((t) => t.stop());
+  };
+}
+

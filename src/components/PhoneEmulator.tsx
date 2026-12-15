@@ -38,6 +38,7 @@ import type {
   MediaActionType,
   MediaPlayerState,
 } from '../engine/types';
+import { VoiceWaveform } from './VoiceWaveform';
 
 export type PhoneScreenState =
   | { view: 'idle' }
@@ -733,8 +734,15 @@ export function PhoneEmulator({
                   {activeOverlay.transcript || 'Listening for command...'}
                 </p>
 
+                {(activeOverlay.isListening || activeOverlay.isThinking) && (
+                  <VoiceWaveform
+                    mode={activeOverlay.isThinking ? 'thinking' : 'listening'}
+                    connectLiveMic={activeOverlay.isListening}
+                  />
+                )}
+
                 {activeOverlay.spokenResponse && (
-                  <p className="mt-1.5 text-xs leading-relaxed text-slate-300">
+                  <p className="mt-2 text-xs leading-relaxed text-slate-300">
                     {activeOverlay.spokenResponse}
                   </p>
                 )}
