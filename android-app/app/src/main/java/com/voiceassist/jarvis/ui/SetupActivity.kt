@@ -37,6 +37,7 @@ import com.voiceassist.jarvis.engine.CustomTriggerRule
 import com.voiceassist.jarvis.engine.CustomTriggerStore
 import com.voiceassist.jarvis.engine.JarvisCommandEngine
 import com.voiceassist.jarvis.notifications.AssistantNotificationListenerService
+import com.voiceassist.jarvis.update.ApkCompatibilityResult
 import com.voiceassist.jarvis.update.AppUpdateManager
 import com.voiceassist.jarvis.update.ReleaseManifest
 import com.voiceassist.jarvis.update.UpdateCheckResult
@@ -1285,8 +1286,38 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         updateStatusText.text = "Downloading v${manifest.versionName}... $pct%"
                     }
                 }
-                updateStatusText.text = "SHA-256 Verified. Opening Android installer..."
-                updateManager.launchApkInstaller(apkFile)
+                when (val compat = updateManager.inspectApkCompatibility(apkFile)) {
+                    is ApkCompatibilityResult.Compatible -> {
+                        updateStatusText.text = "SHA-256 & Signature Verified. Opening Android installer..."
+                        updateManager.launchApkInstaller(apkFile)
+                    }
+
+                    is ApkCompatibilityResult.SignatureMismatch -> {
+                        updateStatusText.text =
+                            "Signing key change hui hai (purana build alag key se signed tha). Ek baar uninstall karke naya APK install karein."
+                        AlertDialog.Builder(this@SetupActivity)
+                            .setTitle("One-Time Clean Reinstall Needed")
+                            .setMessage(
+                                "Purana Jarvis build temporary debug key se signed tha, aur naya build permanent auto-update key se signed hai — isliye Android 'App not installed' dikha sakta hai.\n\n" +
+                                    "1. Pehle 'Download in Browser' tap karein taaki naya APK Downloads me save ho jaye.\n" +
+                                    "2. Phir purana Jarvis uninstall karke Downloads se naya APK install karein.\n" +
+                                    "3. Iske baad har future update bina uninstall ke direct install hoga!"
+                            )
+                            .setPositiveButton("Download in Browser") { _, _ ->
+                                updateManager.openApkDownloadInBrowser(manifest.apkUrl)
+                            }
+                            .setNeutralButton("Uninstall Old App") { _, _ ->
+                                updateManager.openUninstallSelf()
+                            }
+                            .setNegativeButton("Close", null)
+                            .show()
+                    }
+
+                    is ApkCompatibilityResult.Error -> {
+                        updateStatusText.text = "Install check failed: ${compat.reason}"
+                        Toast.makeText(this@SetupActivity, compat.reason, Toast.LENGTH_LONG).show()
+                    }
+                }
             } catch (ex: Exception) {
                 updateStatusText.text = "Update failed: ${ex.localizedMessage}"
                 Toast.makeText(this@SetupActivity, "Update failed: ${ex.localizedMessage}", Toast.LENGTH_LONG).show()

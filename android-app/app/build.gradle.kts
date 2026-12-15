@@ -26,6 +26,16 @@ android {
     }
 
     signingConfigs {
+        getByName("debug") {
+            val permanentKeystore = file("jarvis-debug.keystore")
+            if (permanentKeystore.exists()) {
+                storeFile = permanentKeystore
+                storeType = "PKCS12"
+            }
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
         create("release") {
             val keystoreFile = file("release-keystore.jks")
             if (keystoreFile.exists()) {
@@ -34,13 +44,20 @@ android {
                 keyAlias = System.getenv("KEY_ALIAS")
                 keyPassword = System.getenv("KEY_PASSWORD")
             }
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (file("release-keystore.jks").exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

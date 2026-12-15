@@ -55,12 +55,6 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Cache debug signing keystore for seamless in-app updates
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: jarvis-android-debug-keystore-v1
-
       - name: Compute auto-incrementing version
         id: ver
         run: |
@@ -70,38 +64,32 @@ jobs:
           echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Decode Release Keystore (if configured in GitHub Secrets)
+      - name: Prepare consistent APK signing keystore
         id: signing
         run: |
           if [ -n "\${{ secrets.KEYSTORE_BASE64 }}" ]; then
             echo "\${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > android-app/app/release-keystore.jks
-            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "signed=release-secret" >> "$GITHUB_OUTPUT"
+          elif [ -f "android-app/app/jarvis-debug.keystore" ]; then
+            echo "signed=permanent-repo" >> "$GITHUB_OUTPUT"
+            keytool -list -keystore android-app/app/jarvis-debug.keystore -storetype PKCS12 -storepass android | grep -E "Alias|Certificate fingerprint" || true
           else
-            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "signed=fallback" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build Android APK
+      - name: Build signed Release Android APK
         working-directory: android-app
         env:
           KEYSTORE_PASSWORD: \${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: \${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: \${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ "\${{ steps.signing.outputs.signed }}" = "true" ]; then
-            gradle assembleRelease \\
-              -PversionCode=\${{ steps.ver.outputs.code }} \\
-              -PversionName=\${{ steps.ver.outputs.name }} \\
-              -PgithubRepo=\${{ github.repository }} \\
-              --no-daemon
-            cp app/build/outputs/apk/release/app-release.apk ../app-built.apk
-          else
-            gradle assembleDebug \\
-              -PversionCode=\${{ steps.ver.outputs.code }} \\
-              -PversionName=\${{ steps.ver.outputs.name }} \\
-              -PgithubRepo=\${{ github.repository }} \\
-              --no-daemon
-            cp app/build/outputs/apk/debug/app-debug.apk ../app-built.apk
-          fi
+          gradle assembleRelease \\
+            -PversionCode=\${{ steps.ver.outputs.code }} \\
+            -PversionName=\${{ steps.ver.outputs.name }} \\
+            -PgithubRepo=\${{ github.repository }} \\
+            --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../app-built.apk
 
       - name: Generate SHA-256 & version.json manifest
         run: |
