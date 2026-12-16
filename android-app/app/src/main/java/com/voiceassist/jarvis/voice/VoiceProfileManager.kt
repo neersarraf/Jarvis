@@ -38,7 +38,7 @@ data class VoiceProfileConfig(
     val offlineAudioWakeEnabled: Boolean = true,
     val floatingOverlayEnabled: Boolean = true,
     val hdNaturalVoicePreferred: Boolean = true,
-    val hybridCloudUrl: String = DEFAULT_CLOUD_URL,
+    val hybridCloudUrl: String = VoiceProfileManager.DEFAULT_CLOUD_URL,
     val hybridCloudEnabled: Boolean = true,
     val drivingAutoAnnounceEnabled: Boolean = true
 )
@@ -252,6 +252,6 @@ class VoiceProfileManager(context: Context) {
         private const val DEFAULT_LOCALE = "en-IN"
         private const val DEFAULT_SIM1 = "Personal"
         private const val DEFAULT_SIM2 = "Office"
-        private const val DEFAULT_CLOUD_URL = "https://ais-pre-r6fijsufylg7s6b5ahq7i5-89368917782.asia-east1.run.app"
+        const val DEFAULT_CLOUD_URL = "https://ais-pre-r6fijsufylg7s6b5ahq7i5-89368917782.asia-east1.run.app"
     }
 }
