@@ -22,6 +22,7 @@ import {
   SkipBack,
   SkipForward,
   Unlock,
+  Video,
   X,
 } from 'lucide-react';
 import type {
@@ -62,7 +63,14 @@ export type PhoneScreenState =
   | { view: 'unlock_challenge'; pendingApp: InstalledAppRecord }
   | { view: 'inbox'; title: string; items: InboxItem[] }
   | { view: 'briefing'; briefing: BriefingSummary }
-  | { view: 'navigation'; destination: string; mapsUrl: string };
+  | { view: 'navigation'; destination: string; mapsUrl: string }
+  | {
+      view: 'video_record';
+      startedAt: string;
+      useFrontCamera: boolean;
+      elapsedSeconds: number;
+      savedClipsCount: number;
+    };
 
 interface PhoneEmulatorProps {
   assistantName?: string;
@@ -106,6 +114,8 @@ interface PhoneEmulatorProps {
   onInstallUpdateNow?: () => void;
   onGrantUnknownSourcesAndInstall?: () => void;
   onDismissUpdatePrompt?: () => void;
+  onFlipVideoCamera?: () => void;
+  onStopVideoRecord?: () => void;
 }
 
 function getAppIcon(packageName: string) {
@@ -163,6 +173,8 @@ export function PhoneEmulator({
   onInstallUpdateNow,
   onGrantUnknownSourcesAndInstall,
   onDismissUpdatePrompt,
+  onFlipVideoCamera,
+  onStopVideoRecord,
 }: PhoneEmulatorProps) {
   const showUpdateDialog =
     Boolean(pendingUpdateRelease) &&
@@ -621,6 +633,67 @@ export function PhoneEmulator({
               </div>
             )}
 
+            {screenState.view === 'video_record' && (
+              <div
+                data-testid="phone-video-recorder"
+                data-camera-facing={screenState.useFrontCamera ? 'front' : 'back'}
+                className={`flex flex-1 flex-col justify-between bg-slate-950 px-5 pt-5 text-center ${
+                  activeOverlay ? 'pb-44' : 'pb-6'
+                }`}
+              >
+                <div className="flex items-center justify-between text-xs">
+                  <span
+                    data-testid="phone-video-timer"
+                    className="inline-flex items-center gap-1.5 rounded bg-rose-600/20 px-2.5 py-1 font-mono text-[11px] font-semibold text-rose-400 tabular-nums"
+                  >
+                    <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse" />
+                    REC {formatSecondsClock(screenState.elapsedSeconds)}
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-300">
+                    {screenState.useFrontCamera ? 'Front Camera' : 'Back Camera'} · 1080p
+                  </span>
+                </div>
+
+                <div className="my-auto flex flex-col items-center">
+                  <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-rose-500/40 bg-rose-500/10 text-rose-400">
+                    <Video className="h-8 w-8" />
+                  </div>
+                  <h3 className="mt-3 text-base font-semibold text-white">
+                    Auto-Recording to Gallery
+                  </h3>
+                  <p className="mt-1 max-w-[235px] text-xs leading-relaxed text-slate-400">
+                    Native <span className="font-mono text-slate-200">Camera2 + MediaRecorder</span>{' '}
+                    active ({screenState.useFrontCamera ? 'Front' : 'Back'} lens). Saved to{' '}
+                    <span className="font-mono text-slate-200">Movies/Jarvis</span>.
+                  </p>
+                  {screenState.savedClipsCount > 0 && (
+                    <p className="mt-1.5 font-mono text-[11px] text-emerald-400 tabular-nums">
+                      {screenState.savedClipsCount} clip(s) saved in Gallery
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {onFlipVideoCamera && (
+                    <button
+                      type="button"
+                      onClick={onFlipVideoCamera}
+                      className="rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      Flip Camera
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onStopVideoRecord ?? onReturnIdle}
+                    className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-rose-500 whitespace-nowrap"
+                  >
+                    <span>Stop &amp; Save Video</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {screenState.view === 'unlock_challenge' && (
               <div className="flex flex-1 flex-col items-center justify-center bg-slate-900 px-6 text-center">
                 <div className="flex h-12 w-12 items-center justify-center rounded-full bg-amber-500/15 text-amber-300">
@@ -836,6 +909,15 @@ export function PhoneEmulator({
                     <X className="h-4 w-4" />
                   </button>
                 </div>
+
+                {screenState.view === 'app' && (
+                  <p
+                    data-testid="floating-overlay-app-context"
+                    className="mt-1 font-mono text-[10px] text-slate-400"
+                  >
+                    Floating Overlay · Over {screenState.app.label}
+                  </p>
+                )}
 
                 <p className="mt-1.5 text-sm font-medium text-white">
                   {activeOverlay.transcript || 'Listening for command...'}

@@ -11,8 +11,11 @@ import {
   isMoodMusicPromptRequest,
   isNotificationSourceQuery,
   isPendingNotificationCheck,
+  isVideoRecordCommand,
+  isVideoStopCommand,
   parseDirectOnlineSongRequest,
   resolveSimSelection,
+  wantsFrontCamera,
 } from './jarvisConversation';
 import { SEED_INBOX } from './seedData';
 
@@ -58,13 +61,31 @@ test('mood-based Hindi music prompts on generic play music and resolves online Y
   assert.ok(directYt);
   assert.equal(directYt.source, 'youtube_online');
   assert.equal(directYt.query, 'Kesariya');
+  const directSongHi = parseDirectOnlineSongRequest('Kesariya song play karo');
+  assert.ok(directSongHi);
+  assert.equal(directSongHi.source, 'youtube_online');
+  assert.equal(directSongHi.query, 'Kesariya');
 });
 
-test('camera launch and privacy-first 2-step pending notifications work cleanly', () => {
+test('video record, video stop, front camera, camera launch, and privacy-first 2-step pending notifications work cleanly', () => {
+  assert.equal(isVideoRecordCommand('Video record karo'), true);
+  assert.equal(isVideoRecordCommand('Front camera se video record karo'), true);
+  assert.equal(wantsFrontCamera('Front camera se video record karo'), true);
+  assert.equal(wantsFrontCamera('Selfie video banao'), true);
+  assert.equal(wantsFrontCamera('Video record karo'), false);
+  assert.equal(isVideoStopCommand('Video stop karo'), true);
+  assert.equal(isVideoStopCommand('Recording band karo'), true);
+  assert.equal(isVideoStopCommand('Save video'), true);
+  assert.equal(isVideoRecordCommand('Video stop karo'), false);
+  assert.equal(isVideoRecordCommand('Record video'), true);
+  assert.equal(isVideoRecordCommand('Video camera kholo'), true);
+  assert.equal(isCameraLaunchCommand('Video record karo'), false);
   assert.equal(isCameraLaunchCommand('Camera open karo'), true);
   assert.equal(isCameraLaunchCommand('Open camera'), true);
 
   assert.equal(isPendingNotificationCheck('Koi pending notification hai?'), true);
+  assert.equal(isPendingNotificationCheck('Notifications padh ke batao'), false);
+  assert.equal(isPendingNotificationCheck('Read my notifications'), false);
   assert.equal(isNotificationSourceQuery('Koi pending notification hai?'), false);
 
   const countReply = buildPendingNotificationCountReply(SEED_INBOX);

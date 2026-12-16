@@ -1,15 +1,16 @@
 package com.voiceassist.jarvis.voice
 
-import android.app.PendingIntent
-import android.content.Intent
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import androidx.annotation.RequiresApi
-import com.voiceassist.jarvis.ui.SetupActivity
+import androidx.core.content.ContextCompat
 
 /**
- * Quick Settings Tile so the user can wake Jarvis with one tap from the notification shade or lock screen.
+ * Quick Settings Tile so the user can wake Jarvis with one tap from any screen or lock screen:
+ * speaks "Yes Boss, bataiye" and immediately opens the background command mic without leaving the current app.
  */
 @RequiresApi(Build.VERSION_CODES.N)
 class JarvisQuickTileService : TileService() {
@@ -25,21 +26,16 @@ class JarvisQuickTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val intent = Intent(this, SetupActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            putExtra(JarvisWakeForegroundService.EXTRA_WAKE_UTTERANCE, "Hey Jarvis")
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val pi = PendingIntent.getActivity(
-                this,
-                4102,
-                intent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
-            startActivityAndCollapse(pi)
-        } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(intent)
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            JarvisWakeForegroundService.triggerListenNow(this)
+            qsTile?.apply {
+                state = Tile.STATE_ACTIVE
+                updateTile()
+            }
         }
     }
 }

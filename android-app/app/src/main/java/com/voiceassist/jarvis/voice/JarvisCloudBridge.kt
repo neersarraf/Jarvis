@@ -79,6 +79,37 @@ class JarvisCloudBridge(private val context: Context) {
         }.getOrNull()
     }
 
+    suspend fun resolveYoutubeVideoUrl(
+        baseUrl: String,
+        query: String
+    ): String? = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (cleanBase.isBlank() || !cleanBase.startsWith("https://") || query.isBlank()) {
+            return@withContext null
+        }
+
+        runCatching {
+            val conn = (URL("$cleanBase/api/assistant/youtube-resolve").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 2000
+                readTimeout = 5000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val payload = JSONObject().apply { put("query", query.trim().take(120)) }
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@withContext null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            val url = JSONObject(body).optString("watchUrl").trim()
+            if (url.startsWith("https://www.youtube.com/watch?v=")) url else null
+        }.getOrNull()
+    }
+
     suspend fun speakWithHdVoice(
         baseUrl: String,
         text: String,

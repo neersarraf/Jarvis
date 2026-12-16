@@ -11,6 +11,84 @@ import type {
 
 const EMERGENCY_NUMBERS = new Set(['911', '112', '999', '000']);
 
+const DEVANAGARI_ALIAS_MAP: Record<string, string> = {
+  'राम': 'ram',
+  'मम्मी': 'mom',
+  'माँ': 'mom',
+  'मां': 'mom',
+  'ममी': 'mom',
+  'पापा': 'papa',
+  'डैड': 'dad',
+  'प्रिया': 'priya',
+  'राहुल': 'rahul',
+  'अलेक्स': 'alex',
+  'रोहन': 'rohan',
+  'नेहा': 'neha',
+  'अमित': 'amit',
+  'दीदी': 'didi',
+  'भाई': 'bhai',
+};
+
+const DEVANAGARI_CONSONANTS: Record<string, string> = {
+  'क': 'k', 'ख': 'kh', 'ग': 'g', 'घ': 'gh', 'च': 'ch', 'छ': 'chh', 'ज': 'j', 'झ': 'jh',
+  'ट': 't', 'ठ': 'th', 'ड': 'd', 'ढ': 'dh', 'ण': 'n', 'त': 't', 'थ': 'th', 'द': 'd',
+  'ध': 'dh', 'न': 'n', 'प': 'p', 'फ': 'ph', 'ब': 'b', 'भ': 'bh', 'म': 'm', 'य': 'y',
+  'र': 'r', 'ल': 'l', 'व': 'v', 'श': 'sh', 'ष': 'sh', 'स': 's', 'ह': 'h',
+};
+
+const DEVANAGARI_VOWELS: Record<string, string> = {
+  'अ': 'a', 'आ': 'a', 'इ': 'i', 'ई': 'i', 'उ': 'u', 'ऊ': 'u', 'ए': 'e', 'ऐ': 'ai',
+  'ओ': 'o', 'औ': 'au', 'ा': 'a', 'ि': 'i', 'ी': 'i', 'ु': 'u', 'ू': 'u', 'े': 'e',
+  'ै': 'ai', 'ो': 'o', 'ौ': 'au', 'ं': 'n', 'ँ': 'n', '्': '',
+};
+
+export function transliterateDevanagariQuery(input: string): string {
+  const trimmed = input.trim();
+  if (!/[\u0900-\u097F]/.test(trimmed)) return trimmed.toLowerCase();
+
+  let replaced = trimmed;
+  for (const [dev, latin] of Object.entries(DEVANAGARI_ALIAS_MAP)) {
+    replaced = replaced.replaceAll(dev, latin);
+  }
+  if (!/[\u0900-\u097F]/.test(replaced)) return replaced.toLowerCase();
+
+  let out = '';
+  for (let i = 0; i < replaced.length; i++) {
+    const ch = replaced[i];
+    if (DEVANAGARI_CONSONANTS[ch]) {
+      out += DEVANAGARI_CONSONANTS[ch];
+      const next = replaced[i + 1];
+      if (next && !DEVANAGARI_VOWELS[next] && next !== ' ' && DEVANAGARI_CONSONANTS[next]) {
+        out += 'a';
+      }
+    } else if (DEVANAGARI_VOWELS[ch] !== undefined) {
+      out += DEVANAGARI_VOWELS[ch];
+    } else {
+      out += ch;
+    }
+  }
+  return out.toLowerCase().trim();
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[n];
+}
+
 export function resolveContact(
   query: string,
   contacts: ContactRecord[]
@@ -19,7 +97,7 @@ export function resolveContact(
   const digits = trimmed.replace(/[^0-9+]/g, '');
   const numericCount = digits.replace(/\D/g, '').length;
 
-  if (numericCount >= 3 && !/[a-zA-Z]/.test(trimmed)) {
+  if (numericCount >= 3 && !/[a-zA-Z\u0900-\u097F]/.test(trimmed)) {
     return {
       id: `raw-${digits}`,
       displayName: trimmed,
@@ -31,18 +109,31 @@ export function resolveContact(
     };
   }
 
-  const lowerQuery = trimmed.toLowerCase();
+  const lowerQuery = transliterateDevanagariQuery(trimmed);
+  if (!lowerQuery) return null;
+
   let best: ContactRecord | null = null;
   let bestScore = Number.POSITIVE_INFINITY;
 
   for (const contact of contacts) {
     const lowerName = contact.displayName.toLowerCase();
+    const parts = lowerName.split(/\s+/);
     let score = Number.POSITIVE_INFINITY;
 
     if (lowerName === lowerQuery) score = 0;
     else if (lowerName.startsWith(lowerQuery)) score = 1;
-    else if (lowerName.split(/\s+/).some((part) => part === lowerQuery)) score = 1;
+    else if (parts.some((part) => part === lowerQuery)) score = 1;
     else if (lowerName.includes(lowerQuery)) score = 2;
+    else {
+      const maxAllowed = lowerQuery.length <= 4 ? 1 : 2;
+      const dist = Math.min(
+        levenshteinDistance(lowerName, lowerQuery),
+        ...parts.map((part) => levenshteinDistance(part, lowerQuery))
+      );
+      if (dist <= maxAllowed) {
+        score = 3 + dist;
+      }
+    }
 
     if (score < bestScore) {
       bestScore = score;
@@ -587,7 +678,7 @@ export function dispatchVoiceCommand(
         };
       }
 
-      const needsContacts = /[a-zA-Z]/.test(command.recipientQuery);
+      const needsContacts = /[a-zA-Z\u0900-\u097F]/.test(command.recipientQuery);
       if (needsContacts && !ctx.permissions.READ_CONTACTS) {
         steps.push({
           stage: 'READ_CONTACTS Permission',
@@ -692,7 +783,7 @@ export function dispatchVoiceCommand(
         };
       }
 
-      const needsContacts = /[a-zA-Z]/.test(command.recipientQuery);
+      const needsContacts = /[a-zA-Z\u0900-\u097F]/.test(command.recipientQuery);
       if (needsContacts && !ctx.permissions.READ_CONTACTS) {
         steps.push({
           stage: 'READ_CONTACTS Permission',
@@ -778,7 +869,7 @@ export function dispatchVoiceCommand(
         };
       }
 
-      const needsContacts = /[a-zA-Z]/.test(command.recipientQuery);
+      const needsContacts = /[a-zA-Z\u0900-\u097F]/.test(command.recipientQuery);
       if (needsContacts && !ctx.permissions.READ_CONTACTS) {
         steps.push({
           stage: 'READ_CONTACTS Permission',

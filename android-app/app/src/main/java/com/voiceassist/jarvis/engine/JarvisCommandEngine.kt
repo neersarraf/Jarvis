@@ -1,6 +1,7 @@
 package com.voiceassist.jarvis.engine
 
 import android.Manifest
+import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -21,7 +22,9 @@ import android.telephony.SmsManager
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.voiceassist.jarvis.hardware.DeviceHardwareController
+import com.voiceassist.jarvis.media.LocalMusicPlayer
 import com.voiceassist.jarvis.notifications.AssistantNotificationListenerService
+import com.voiceassist.jarvis.ui.JarvisVideoRecorderActivity
 import com.voiceassist.jarvis.voice.VoiceProfileManager
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
@@ -37,7 +40,11 @@ data class JarvisActionOutput(
 )
 
 private sealed class PendingPrompt {
-    data class AwaitingSim(val displayName: String, val phoneNumber: String) : PendingPrompt()
+    data class AwaitingSim(
+        val displayName: String,
+        val phoneNumber: String,
+        val useSpeakerphone: Boolean = false
+    ) : PendingPrompt()
     data class AwaitingMusicMood(val preferredSource: String) : PendingPrompt()
 }
 
@@ -98,29 +105,43 @@ class JarvisCommandEngine(
             rawLower
         }
 
-        // Wake-word only ("Hey Jarvis") -> immediately says "Yes Boss" and listens for command!
+        // Wake-word only ("Hey Jarvis") -> immediately says "Yes Boss, bataiye" and listens for command!
         if (wakeMatch != null && lower.isEmpty()) {
             val ack = profileManager.load().greetingPrefix.ifBlank { "Yes Boss" }
             return JarvisActionOutput(
-                spokenText = ack,
+                spokenText = "$ack, bataiye",
                 statusBadge = "Yes Boss · Listening",
                 success = true,
                 autoListenFollowUp = true,
-                quickReplies = listOf("Call Ram", "Play the music", "Camera open karo", "Koi pending notification hai?")
+                quickReplies = listOf("Call Ram", "Video record karo", "Play the music", "Notifications padh ke batao")
             )
         }
 
         if (lower.isEmpty() || lower in listOf("hello", "hi", "namaste", "suno", "sun rahe ho")) {
             val ack = profileManager.load().greetingPrefix.ifBlank { "Yes Boss" }
             return JarvisActionOutput(
-                spokenText = "$ack, boliye kya kaam karna hai?",
+                spokenText = "$ack, bataiye kya kaam karna hai?",
                 statusBadge = "Listening",
                 success = true,
                 autoListenFollowUp = true
             )
         }
 
-        // 1. Camera Direct Launch ("Camera open karo" / "Open camera")
+        // 1A. Video Recording Stop ("Video stop karo" / "Recording band karo")
+        if (isVideoStopIntent(lower)) {
+            return if (JarvisVideoRecorderActivity.stopActive(context)) {
+                ok("Video recording band karke Gallery me save kar diya hai.", "Video Saved")
+            } else {
+                ok("Abhi koi video recording chal nahi rahi hai.", "Not Recording")
+            }
+        }
+
+        // 1A-2. Auto-Start Video Recording ("Video record karo" / "Front camera se video banao")
+        if (isVideoRecordIntent(lower)) {
+            return handleVideoRecord(lower)
+        }
+
+        // 1B. Camera Direct Launch ("Camera open karo" / "Open camera")
         if (isCameraLaunchIntent(lower)) {
             return handleOpenCamera()
         }
@@ -143,7 +164,10 @@ class JarvisCommandEngine(
         // 1E. Turn-by-Turn Google Maps Navigation
         tryHandleNavigation(cleaned)?.let { return it }
 
-        // 2. Privacy-First 2-Step Pending Notifications
+        // 2. Notification Readout vs Privacy-First Pending Check
+        if (isExplicitReadNotificationIntent(lower)) {
+            return handleReadInbox(lower)
+        }
         if (isNotificationSourceQuery(lower)) {
             return handleNotificationSourcesOnly()
         }
@@ -167,17 +191,21 @@ class JarvisCommandEngine(
         }
 
         // 6. Phone Call (Dual-SIM conversational flow: asks Personal or Office SIM)
-        if (lower.startsWith("call ") || lower.contains("ko call") || lower.contains("phone lagao") || lower.contains("call karo")) {
+        if (isCallIntent(lower)) {
             return handleCall(cleaned, lower)
         }
 
-        // 7. WhatsApp Message
-        if (lower.startsWith("whatsapp ") || lower.contains("whatsapp bhejo") || lower.contains("whatsapp karo")) {
+        // 7. WhatsApp Message (do not hijack "WhatsApp open karo" / "WhatsApp khol do")
+        if (!isOpenAppIntent(lower) &&
+            (lower.startsWith("whatsapp ") || lower.contains("whatsapp bhejo") || lower.contains("whatsapp karo"))
+        ) {
             return handleWhatsApp(cleaned)
         }
 
-        // 8. Send SMS
-        if (lower.startsWith("sms ") || lower.startsWith("send sms ") || lower.contains("message bhejo")) {
+        // 8. Send SMS (do not hijack "SMS open karo")
+        if (!isOpenAppIntent(lower) &&
+            (lower.startsWith("sms ") || lower.startsWith("send sms ") || lower.contains("message bhejo"))
+        ) {
             return handleSms(cleaned)
         }
 
@@ -199,8 +227,8 @@ class JarvisCommandEngine(
             return handleMediaControl(cleaned, lower)
         }
 
-        // 12. Open Installed App
-        if (lower.startsWith("open ") || lower.endsWith(" kholo") || lower.endsWith(" chalao") || lower.contains(" launch ")) {
+        // 12. Open Installed App (supports "open YouTube", "YouTube open karo", "WhatsApp khol do", etc.)
+        if (isOpenAppIntent(lower)) {
             return handleOpenApp(lower)
         }
 
@@ -355,6 +383,57 @@ class JarvisCommandEngine(
         }
     }
 
+    private fun isVideoRecordIntent(lower: String): Boolean {
+        val hasVideo = lower.contains("video") || lower.contains("recording")
+        if (!hasVideo) return false
+        return lower.contains("record") || lower.contains("banao") || lower.contains("shoot") ||
+            lower.contains("start") || lower.contains("chalu") || lower.contains("on") ||
+            lower.contains("capture") || lower.contains("camera") || lower.contains("karo")
+    }
+
+    private fun isVideoStopIntent(lower: String): Boolean {
+        return (lower.contains("video") || lower.contains("recording")) &&
+            (lower.contains("stop") || lower.contains("band") || lower.contains("roko") || lower.contains("save"))
+    }
+
+    private fun handleVideoRecord(lower: String): JarvisActionOutput {
+        val useFront = lower.contains("front") || lower.contains("selfie") || lower.contains("aage")
+        val hasCamera = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+        if (hasCamera && hasMic) {
+            val launched = runCatching {
+                JarvisVideoRecorderActivity.launch(context, useFrontCamera = useFront)
+                true
+            }.getOrDefault(false)
+            if (launched) {
+                val lensLabel = if (useFront) "Front camera" else "Back camera"
+                return ok(
+                    "$lensLabel se video recording start kar di hai. Rokne ke liye Stop dabayein ya 'Video stop karo' bolein.",
+                    "REC · $lensLabel"
+                )
+            }
+        }
+
+        val videoCameraIntent = Intent(MediaStore.INTENT_ACTION_VIDEO_CAMERA).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val captureIntent = Intent(MediaStore.ACTION_VIDEO_CAPTURE).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(videoCameraIntent)
+            ok("Video camera open kar diya hai. Auto-start recording ke liye Camera permission allow karein.", "Video Camera")
+        }.getOrElse {
+            runCatching {
+                context.startActivity(captureIntent)
+                ok("Video recorder open kar diya hai.", "Video Camera")
+            }.getOrElse {
+                handleOpenCamera()
+            }
+        }
+    }
+
     private fun isCameraLaunchIntent(lower: String): Boolean {
         return lower.contains("camera") &&
             (lower.contains("open") || lower.contains("khol") || lower.contains("start") ||
@@ -374,6 +453,13 @@ class JarvisCommandEngine(
         }
     }
 
+    private fun isExplicitReadNotificationIntent(lower: String): Boolean {
+        val hasNotif = lower.contains("notification") || lower.contains("notif")
+        if (!hasNotif) return false
+        return lower.contains("read") || lower.contains("padh") || lower.contains("sunao") ||
+            lower.contains("batao") || lower.contains("kya aaya") || lower.contains("suna")
+    }
+
     private fun isNotificationSourceQuery(lower: String): Boolean {
         val hasNotif = lower.contains("notification") || lower.contains("notif")
         if (!hasNotif) return false
@@ -384,7 +470,7 @@ class JarvisCommandEngine(
 
     private fun isPendingNotificationCheck(lower: String): Boolean {
         val hasNotif = lower.contains("notification") || lower.contains("notif") || lower.contains("alert")
-        if (!hasNotif || isNotificationSourceQuery(lower)) return false
+        if (!hasNotif || isNotificationSourceQuery(lower) || isExplicitReadNotificationIntent(lower)) return false
         return lower.contains("pending") || lower.contains("koi") || lower.contains("any") ||
             lower.contains("hai") || lower.contains("hain") || lower.contains("check")
     }
@@ -555,15 +641,33 @@ class JarvisCommandEngine(
             )
         }
         pendingPrompt = null
-        return placeCallOnSim(prompt.displayName, prompt.phoneNumber, choice.first, choice.second)
+        return placeCallOnSim(
+            displayName = prompt.displayName,
+            numberToDial = prompt.phoneNumber,
+            simSlotIndex = choice.first,
+            simLabel = choice.second,
+            useSpeakerphone = prompt.useSpeakerphone
+        )
+    }
+
+    private fun isCallIntent(lower: String): Boolean {
+        return Regex("\\b(call|dial|ring)\\b").containsMatchIn(lower) ||
+            lower.contains("phone lagao") ||
+            lower.contains("phone karo") ||
+            lower.contains("phone milao") ||
+            lower.contains("call lagao") ||
+            lower.contains("call karo") ||
+            lower.contains("कॉल") ||
+            lower.contains("फोन")
     }
 
     private fun handleCall(cleaned: String, lower: String): JarvisActionOutput {
         val inlineSim = detectSimSlot(lower)
-        val rawTarget = cleaned
+        val wantsSpeaker = lower.contains("speaker") || lower.contains("loudspeaker") || lower.contains("स्पीकर")
+        val normalizedLatin = transliterateDevanagariBasic(cleaned)
+        val rawTarget = normalizedLatin
             .replace(Regex("^(hey\\s+|ok\\s+)?(jarvis|friday)[,\\s]*", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("^(call|dial)\\s+", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\s*(ko\\s+)?(call|phone)(\\s+(lagao|karo|milao))?$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\b(call|dial|ring|phone|lagao|laga\\s*do|karo|kar\\s*do|milao|ko|please|bhai|speaker|loudspeaker|par|pe)\\b", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("\\b(from|via|using|with|on|se|sim\\s*1|sim\\s*2|sim|personal|office|work|private)\\b", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
@@ -590,11 +694,11 @@ class JarvisCommandEngine(
         }
 
         if (inlineSim != null) {
-            return placeCallOnSim(displayName, numberToDial, inlineSim.first, inlineSim.second)
+            return placeCallOnSim(displayName, numberToDial, inlineSim.first, inlineSim.second, wantsSpeaker)
         }
 
         val cfg = profileManager.load()
-        pendingPrompt = PendingPrompt.AwaitingSim(displayName, numberToDial)
+        pendingPrompt = PendingPrompt.AwaitingSim(displayName, numberToDial, wantsSpeaker)
         return JarvisActionOutput(
             spokenText = profileManager.formatReply(
                 "$displayName ko kaunse SIM se call karu — ${cfg.sim1Name} ya ${cfg.sim2Name}?"
@@ -610,7 +714,8 @@ class JarvisCommandEngine(
         displayName: String,
         numberToDial: String,
         simSlotIndex: Int,
-        simLabel: String
+        simLabel: String,
+        useSpeakerphone: Boolean = false
     ): JarvisActionOutput {
         val hasCallPerm = ContextCompat.checkSelfPermission(
             context,
@@ -623,6 +728,16 @@ class JarvisCommandEngine(
             putExtra("com.android.phone.force.slot", true)
             putExtra("com.android.phone.extra.slot", simSlotIndex)
             putExtra("simSlot", simSlotIndex)
+            if (useSpeakerphone) {
+                putExtra(TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE, true)
+            }
+        }
+
+        if (useSpeakerphone) {
+            runCatching {
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.isSpeakerphoneOn = true
+            }
         }
 
         val hasPhoneStatePerm = ContextCompat.checkSelfPermission(
@@ -806,11 +921,12 @@ class JarvisCommandEngine(
     private fun isMediaIntent(lower: String): Boolean {
         return lower.contains("play") ||
             lower.contains("pause") ||
+            lower.contains("gana") ||
             lower.contains("gaana") ||
             lower.contains("gaane") ||
             lower.contains("music") ||
             lower.contains("song") ||
-            lower.contains("youtube") ||
+            lower.contains("bajao") ||
             lower.contains("next song") ||
             lower.contains("agla gaana") ||
             lower.contains("previous song") ||
@@ -859,10 +975,8 @@ class JarvisCommandEngine(
         val moodMatch = detectHindiMoodQuery(lowerReply)
 
         if (wantsOffline || (!isNetworkAvailable() && !lowerReply.contains("youtube"))) {
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            dispatchMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_PLAY)
             val label = moodMatch?.first ?: cleaned
-            return ok("$label mood ke liye aapke offline music player se gaana play kar raha hoon.", "Offline Music")
+            return playOfflineSongOrFallback(query = null, moodHint = label)
         }
 
         val query = moodMatch?.second ?: "$cleaned hindi song"
@@ -870,7 +984,74 @@ class JarvisCommandEngine(
         return launchYouTubeSearch(query, label)
     }
 
+    fun extractOnlineSongAutoPlayQuery(rawUtterance: String): String? {
+        val lower = rawUtterance.trim().lowercase(Locale.ROOT)
+        if (lower.contains("offline") || lower.contains("local")) return null
+        if (!isMediaIntent(lower)) return null
+        if (lower.contains("pause") || lower.contains("stop") || lower.contains("band") || lower.contains("next") || lower.contains("previous") || lower.contains("volume")) {
+            return null
+        }
+
+        val ytDirectHi = Regex(
+            "^(?:youtube|yt|online)?\\s*(?:par|pe|mein|me|se)?\\s*(.+?)\\s+(?:song|songs|gana|gaana|gaane)?\\s*(?:bajao|baja\\s*do|play\\s*karo|play\\s*kar\\s*do|chalao|chala\\s*do)$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)?.groupValues?.getOrNull(1)?.trim()
+        val ytDirectEn = Regex("^play\\s+(?:the\\s+)?(.+?)(?:\\s+(?:on\\s+)?(?:youtube|yt|online|song|music))?$", RegexOption.IGNORE_CASE)
+            .find(lower)?.groupValues?.getOrNull(1)?.trim()
+        val rawCandidate = (ytDirectHi ?: ytDirectEn)?.trim().orEmpty()
+        val genericWords = setOf("", "music", "the music", "song", "songs", "a song", "gana", "gaana", "gaane", "koi", "koi gana", "koi gaana", "koi song")
+        if (rawCandidate.isNotBlank() && rawCandidate !in genericWords) {
+            return detectHindiMoodQuery(rawCandidate)?.second ?: rawCandidate
+        }
+        return detectHindiMoodQuery(lower)?.second
+    }
+
+    fun launchResolvedYouTubeOrSearch(label: String, directWatchUrl: String?): JarvisActionOutput {
+        if (!directWatchUrl.isNullOrBlank()) {
+            val uri = Uri.parse(directWatchUrl)
+            val ytIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                setPackage("com.google.android.youtube")
+            }
+            val started = runCatching {
+                context.startActivity(ytIntent)
+                true
+            }.getOrElse {
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, uri).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+                    true
+                }.getOrDefault(false)
+            }
+            if (started) {
+                return ok("YouTube par $label directly play kar raha hoon.", "YouTube Auto-Play")
+            }
+        }
+        return launchYouTubeSearch(label, label)
+    }
+
     private fun launchYouTubeSearch(query: String, label: String): JarvisActionOutput {
+        // First try Android's official auto-play intent (auto-starts song in YouTube Music / Spotify / YouTube!)
+        val autoPlayIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+            putExtra(SearchManager.QUERY, query.trim())
+            putExtra(MediaStore.EXTRA_MEDIA_TITLE, query.trim())
+        }
+        val autoPlayed = runCatching {
+            val ytMusicIntent = Intent(autoPlayIntent).setPackage("com.google.android.apps.youtube.music")
+            context.startActivity(ytMusicIntent)
+            true
+        }.getOrElse {
+            runCatching {
+                val ytAutoIntent = Intent(autoPlayIntent).setPackage("com.google.android.youtube")
+                context.startActivity(ytAutoIntent)
+                true
+            }.getOrDefault(false)
+        }
+        if (autoPlayed) {
+            return ok("YouTube par $label directly play kar raha hoon.", "YouTube Auto-Play")
+        }
+
         val encoded = URLEncoder.encode(query.trim(), "UTF-8")
         val ytUrl = Uri.parse("https://www.youtube.com/results?search_query=$encoded")
         val ytIntent = Intent(Intent.ACTION_VIEW, ytUrl).apply {
@@ -892,10 +1073,26 @@ class JarvisCommandEngine(
         return if (launched) {
             ok("YouTube par $label Hindi songs chala raha hoon.", "YouTube · $label")
         } else {
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            dispatchMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_PLAY)
-            ok("YouTube open nahi hua, offline player se music play kar raha hoon.", "Offline Fallback")
+            playOfflineSongOrFallback(query = query, moodHint = label)
         }
+    }
+
+    private fun playOfflineSongOrFallback(query: String?, moodHint: String?): JarvisActionOutput {
+        val localTrack = LocalMusicPlayer.playMatching(context, query = query, moodHint = moodHint)
+        if (localTrack != null) {
+            return ok(
+                "Offline phone library se \"${localTrack.title}\" play kar raha hoon.",
+                "Offline MP3 · ${localTrack.title.take(18)}"
+            )
+        }
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        dispatchMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_PLAY)
+        val permHint = if (!LocalMusicPlayer.hasAudioPermission(context)) {
+            " Offline MP3 ke liye Setup me Audio Storage permission allow karein."
+        } else {
+            ""
+        }
+        return ok("Offline music player se gaana play kar raha hoon.$permHint", "Offline Music")
     }
 
     private fun handleMediaControl(cleaned: String, lower: String): JarvisActionOutput {
@@ -910,50 +1107,64 @@ class JarvisCommandEngine(
                 return ok("Media volume kam kar diya hai.", "Volume Down")
             }
             lower.contains("next") || lower.contains("agla") -> {
+                val nextLocal = LocalMusicPlayer.playNext()
+                if (nextLocal != null) {
+                    return ok("Agla offline gaana \"${nextLocal.title}\" play kar raha hoon.", "Next MP3")
+                }
                 dispatchMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_NEXT)
                 return ok("Agla track chala diya.", "Next Track")
             }
             lower.contains("previous") || lower.contains("pichla") -> {
+                val prevLocal = LocalMusicPlayer.playPrevious()
+                if (prevLocal != null) {
+                    return ok("Pichla offline gaana \"${prevLocal.title}\" play kar raha hoon.", "Prev MP3")
+                }
                 dispatchMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
                 return ok("Pichla track chala diya.", "Previous Track")
             }
             lower.contains("pause") || lower.contains("band") || lower.contains("roko") -> {
+                if (LocalMusicPlayer.pause()) {
+                    return ok("Offline music pause kar diya.", "MP3 Paused")
+                }
                 dispatchMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_PAUSE)
                 return ok("Music pause kar diya.", "Media Paused")
             }
         }
 
-        // Direct YouTube song request (e.g. "YouTube par Kesariya bajao" / "Play Tum Hi Ho on YouTube")
+        val wantsOffline = lower.contains("offline") || lower.contains("local") || lower.contains("mp3")
+
         val ytDirectHi = Regex(
-            "^(?:youtube|yt|online)\\s+(?:par|pe|mein|me|se)?\\s*(.+?)\\s+(?:song|songs|gaana|gaane)?\\s*(?:bajao|baja\\s*do|play\\s*karo|chalao|chala\\s*do)$",
+            "^(?:youtube|yt|online|offline)?\\s*(?:par|pe|mein|me|se)?\\s*(.+?)\\s+(?:song|songs|gana|gaana|gaane|mp3)?\\s*(?:bajao|baja\\s*do|play\\s*karo|play\\s*kar\\s*do|chalao|chala\\s*do)$",
             RegexOption.IGNORE_CASE
         ).find(lower)?.groupValues?.getOrNull(1)?.trim()
-        val ytDirectEn = Regex("^play\\s+(.+?)\\s+(?:on\\s+)?(?:youtube|yt|online)$", RegexOption.IGNORE_CASE)
+        val ytDirectEn = Regex("^play\\s+(?:the\\s+)?(.+?)(?:\\s+(?:on\\s+)?(?:youtube|yt|online|offline|song|music))?$", RegexOption.IGNORE_CASE)
             .find(lower)?.groupValues?.getOrNull(1)?.trim()
-        val directQuery = ytDirectHi ?: ytDirectEn
-        if (!directQuery.isNullOrBlank()) {
-            return if (isNetworkAvailable()) {
+        val rawCandidate = (ytDirectHi ?: ytDirectEn)?.trim().orEmpty()
+        val genericWords = setOf("", "music", "the music", "song", "songs", "a song", "gana", "gaana", "gaane", "koi", "koi gana", "koi gaana", "koi song", "offline", "local")
+        val directQuery = if (rawCandidate.lowercase(Locale.ROOT) in genericWords) null else rawCandidate
+
+        if (!directQuery.isNullOrBlank() && detectHindiMoodQuery(directQuery) == null) {
+            return if (!wantsOffline && isNetworkAvailable()) {
                 launchYouTubeSearch(directQuery, directQuery)
             } else {
-                dispatchMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_PLAY)
-                ok("Internet offline hai, isliye offline music player se gaana play kar raha hoon.", "Offline Music")
+                playOfflineSongOrFallback(query = directQuery, moodHint = null)
             }
         }
 
-        // Mood already named in utterance
         val inlineMood = detectHindiMoodQuery(lower)
         if (inlineMood != null) {
-            return if (lower.contains("offline") || !isNetworkAvailable()) {
-                dispatchMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_PLAY)
-                ok("${inlineMood.first} mood ke liye offline music play kar raha hoon.", "Offline Music")
+            return if (wantsOffline || !isNetworkAvailable()) {
+                playOfflineSongOrFallback(query = null, moodHint = inlineMood.first)
             } else {
                 launchYouTubeSearch(inlineMood.second, inlineMood.first)
             }
         }
 
-        // Generic "Play the music" / "Gaana bajao" -> Ask user's mood!
+        if (wantsOffline) {
+            return playOfflineSongOrFallback(query = null, moodHint = null)
+        }
+
         val pref = when {
-            lower.contains("offline") || lower.contains("local") -> "offline"
             lower.contains("youtube") || lower.contains("online") -> "youtube_online"
             else -> "auto"
         }
@@ -975,29 +1186,53 @@ class JarvisCommandEngine(
         audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
     }
 
+    private fun isOpenAppIntent(lower: String): Boolean {
+        return Regex("\\b(open|launch|kholo|khol\\s*do|khol|chalu\\s*karo|chalao|start)\\b").containsMatchIn(lower)
+    }
+
     private fun handleOpenApp(lower: String): JarvisActionOutput {
-        val query = lower
-            .replace(Regex("^(open|launch)\\s+"), "")
-            .replace(Regex("\\s+(kholo|chalao|app)$"), "")
+        val rawQuery = lower
+            .replace(Regex("\\b(open|launch|start|kholo|khol\\s*do|khol|chalu\\s*karo|chalu|chalao|karo|kar\\s*do|app|application|please|jarvis|friday)\\b"), " ")
+            .replace(Regex("\\s+"), " ")
             .trim()
-        if (query.isBlank()) {
+        if (rawQuery.isBlank()) {
             return fail("Kaunsa app kholna hai, naam boliye.", "Need App Name")
         }
+
+        val aliasMap = mapOf(
+            "yt" to "youtube",
+            "wa" to "whatsapp",
+            "whats app" to "whatsapp",
+            "insta" to "instagram",
+            "fb" to "facebook",
+            "maps" to "maps",
+            "google maps" to "maps",
+            "mail" to "gmail",
+            "calc" to "calculator",
+            "browser" to "chrome",
+            "gallery" to "photos",
+            "dialer" to "phone",
+            "call app" to "phone"
+        )
+        val query = aliasMap[rawQuery] ?: rawQuery
 
         val pm = context.packageManager
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(mainIntent, 0)
         val match = apps.firstOrNull { info ->
             val label = info.loadLabel(pm).toString().lowercase(Locale.ROOT)
-            label == query || label.contains(query) || info.activityInfo.packageName.lowercase(Locale.ROOT).contains(query)
+            label == query
+        } ?: apps.firstOrNull { info ->
+            val label = info.loadLabel(pm).toString().lowercase(Locale.ROOT)
+            label.contains(query) || query.contains(label) || info.activityInfo.packageName.lowercase(Locale.ROOT).contains(query)
         }
 
         if (match == null) {
-            return fail("$query app phone me install nahi mila.", "App Not Found")
+            return fail("$rawQuery app phone me install nahi mila.", "App Not Found")
         }
 
         val launchIntent = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
-            ?: return fail("$query launch nahi ho paya.", "Launch Failed")
+            ?: return fail("$rawQuery launch nahi ho paya.", "Launch Failed")
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(launchIntent)
         val appLabel = match.loadLabel(pm).toString()
@@ -1011,11 +1246,16 @@ class JarvisCommandEngine(
         ) == PackageManager.PERMISSION_GRANTED
         if (!granted) return null
 
-        val target = query.trim().lowercase(Locale.ROOT)
+        val target = transliterateDevanagariBasic(query).trim().lowercase(Locale.ROOT)
+        if (target.isBlank()) return null
+
         val projection = arrayOf(
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
             ContactsContract.CommonDataKinds.Phone.NUMBER
         )
+        var bestFuzzy: Pair<String, String>? = null
+        var bestDist = Int.MAX_VALUE
+
         context.contentResolver.query(
             ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
             projection,
@@ -1026,12 +1266,74 @@ class JarvisCommandEngine(
             while (cursor.moveToNext()) {
                 val name = cursor.getString(0)?.trim().orEmpty()
                 val phone = cursor.getString(1)?.trim().orEmpty()
-                if (name.lowercase(Locale.ROOT).contains(target) && phone.isNotBlank()) {
+                if (name.isBlank() || phone.isBlank()) continue
+                val lowerName = transliterateDevanagariBasic(name).lowercase(Locale.ROOT)
+
+                if (lowerName == target || lowerName.contains(target)) {
                     return name to phone
+                }
+
+                // Fuzzy phonetic / Levenshtein match against first name and full name
+                val words = lowerName.split(Regex("\\s+")).filter { it.isNotBlank() }
+                val minWordDist = (words + lowerName).minOfOrNull { levenshtein(it, target) } ?: Int.MAX_VALUE
+                val maxAllowed = if (target.length <= 4) 1 else 2
+                if (minWordDist <= maxAllowed && minWordDist < bestDist) {
+                    bestDist = minWordDist
+                    bestFuzzy = name to phone
                 }
             }
         }
-        return null
+        return bestFuzzy
+    }
+
+    private fun transliterateDevanagariBasic(input: String): String {
+        val commonWords = mapOf(
+            "राम" to "ram",
+            "मम्मी" to "mom",
+            "माँ" to "mom",
+            "मां" to "mom",
+            "पापा" to "papa",
+            "ऑफिस" to "office",
+            "घर" to "home",
+            "प्रिया" to "priya",
+            "राहुल" to "rahul",
+            "अमित" to "amit",
+            "अजय" to "ajay",
+            "रोहित" to "rohit",
+            "विकास" to "vikas",
+            "सूरज" to "suraj",
+            "कॉल" to "call",
+            "फोन" to "phone",
+            "लगाओ" to "lagao",
+            "करो" to "karo",
+            "को" to "ko"
+        )
+        var text = input
+        for ((hi, en) in commonWords) {
+            if (text.contains(hi)) text = text.replace(hi, en)
+        }
+        return text
+    }
+
+    private fun levenshtein(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        val prev = IntArray(b.length + 1) { it }
+        val curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = minOf(
+                    curr[j - 1] + 1,
+                    prev[j] + 1,
+                    prev[j - 1] + cost
+                )
+            }
+            System.arraycopy(curr, 0, prev, 0, b.length + 1)
+        }
+        return prev[b.length]
     }
 
     private fun readRecentMissedCallCount(): Int {

@@ -420,6 +420,47 @@ async function startServer() {
     }
   });
 
+  app.post('/api/assistant/youtube-resolve', async (req, res) => {
+    const body = (req.body ?? {}) as { query?: unknown };
+    const query = sanitizeString(body.query, 140);
+    if (!query) {
+      res.status(400).json({ error: 'Query is required.' });
+      return;
+    }
+
+    const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 4000);
+      const ytRes = await fetch(searchUrl, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+          'Accept-Language': 'en-IN,en;q=0.9,hi;q=0.8',
+        },
+      });
+      clearTimeout(timeout);
+
+      if (!ytRes.ok) {
+        res.json({ ok: false, watchUrl: null, searchUrl });
+        return;
+      }
+
+      const html = await ytRes.text();
+      const match = html.match(/"videoId":"([A-Za-z0-9_-]{11})"/);
+      const videoId = match?.[1] ?? null;
+      res.json({
+        ok: Boolean(videoId),
+        videoId,
+        watchUrl: videoId ? `https://www.youtube.com/watch?v=${videoId}` : null,
+        searchUrl,
+      });
+    } catch {
+      res.json({ ok: false, watchUrl: null, searchUrl });
+    }
+  });
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

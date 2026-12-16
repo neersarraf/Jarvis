@@ -130,8 +130,31 @@ export function detectWakeWord(
   };
 }
 
+export function isVideoStopCommand(rawUtterance: string): boolean {
+  const lower = rawUtterance.trim().toLowerCase();
+  return (
+    /\b(video|vidio|recording|rec)\b/.test(lower) &&
+    /\b(stop|band|roko|save|end|finish|khatam|off)\b/.test(lower)
+  );
+}
+
+export function wantsFrontCamera(rawUtterance: string): boolean {
+  const lower = rawUtterance.trim().toLowerCase();
+  return /\b(front|selfie|aage|samne|saamne)\b/.test(lower);
+}
+
+export function isVideoRecordCommand(rawUtterance: string): boolean {
+  const lower = rawUtterance.trim().toLowerCase();
+  if (isVideoStopCommand(lower)) return false;
+  return (
+    /\b(video|vidio)\b/.test(lower) &&
+    /\b(record|recording|rec|banao|bana|shoot|capture|start|chalu|kholo|open|karo)\b/.test(lower)
+  );
+}
+
 export function isCameraLaunchCommand(rawUtterance: string): boolean {
   const lower = rawUtterance.trim().toLowerCase();
+  if (isVideoRecordCommand(lower) || isVideoStopCommand(lower)) return false;
   return (
     /\bcamera\b/.test(lower) &&
     /\b(open|kholo|khol|launch|start|chalu|on|karo|selfie|photo)\b/.test(lower)
@@ -140,12 +163,15 @@ export function isCameraLaunchCommand(rawUtterance: string): boolean {
 
 /**
  * Privacy-first Step 1: User asks "Koi pending notification hai?" -> Yes/No + count only.
+ * Explicit read commands ("notifications padh ke batao", "read notifications") return false
+ * so they flow to ReadInbox.
  */
 export function isPendingNotificationCheck(rawUtterance: string): boolean {
   const lower = rawUtterance.trim().toLowerCase();
   const hasNotifWord = /\b(notification|notifications|notif|alert|alerts)\b/.test(lower);
   if (!hasNotifWord) return false;
   if (isNotificationSourceQuery(lower)) return false;
+  if (/\b(read|padh|padho|sunao|batao)\b/.test(lower)) return false;
   return /\b(pending|koi|any|hai|hain|check|new|naya|aaya|aaye)\b/.test(lower);
 }
 
@@ -327,8 +353,23 @@ export function parseDirectOnlineSongRequest(rawUtterance: string): {
     return { query: q, source: 'youtube_online', mood: detectMusicMood(q) };
   }
 
+  const directSongHi = cleaned.match(
+    /^(.+?)\s+(?:song|songs|gaana|gana|gaane)\s+(?:play\s*karo|play|bajao|baja\s*do|chalao|chala\s*do)$/i
+  );
+  if (directSongHi?.[1]) {
+    const q = directSongHi[1].trim();
+    if (q.length >= 2 && !/^(the|some|a|koi|mera|hindi)$/i.test(q)) {
+      const pref = detectMusicSourcePreference(lower);
+      return {
+        query: q,
+        source: pref === 'offline' ? 'offline' : 'youtube_online',
+        mood: detectMusicMood(q),
+      };
+    }
+  }
+
   const mood = detectMusicMood(lower);
-  const mentionsMusic = /\b(play|bajao|baja\s*do|chalao|song|songs|gaana|gaane|music|youtube|online|offline)\b/.test(
+  const mentionsMusic = /\b(play|bajao|baja\s*do|chalao|song|songs|gaana|gana|gaane|music|youtube|online|offline)\b/.test(
     lower
   );
   if (mood && mentionsMusic) {

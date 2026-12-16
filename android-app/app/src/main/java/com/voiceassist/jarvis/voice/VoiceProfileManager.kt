@@ -31,9 +31,12 @@ data class VoiceProfileConfig(
     val speechLocaleTag: String = "en-IN",
     val soundEffectsEnabled: Boolean = true,
     val ownerOnlyVoiceLock: Boolean = false,
+    val voiceMatchThreshold: Float = SpeakerVoiceVerifier.DEFAULT_THRESHOLD,
     val sim1Name: String = "Personal",
     val sim2Name: String = "Office",
     val wakeWordEnabled: Boolean = false,
+    val offlineAudioWakeEnabled: Boolean = true,
+    val floatingOverlayEnabled: Boolean = true,
     val hdNaturalVoicePreferred: Boolean = true,
     val hybridCloudUrl: String = DEFAULT_CLOUD_URL,
     val hybridCloudEnabled: Boolean = true,
@@ -57,9 +60,12 @@ class VoiceProfileManager(context: Context) {
             speechLocaleTag = rawLocale.ifBlank { DEFAULT_LOCALE },
             soundEffectsEnabled = prefs.getBoolean(KEY_SOUND_FX, true),
             ownerOnlyVoiceLock = prefs.getBoolean(KEY_OWNER_LOCK, false),
+            voiceMatchThreshold = prefs.getFloat(KEY_VOICE_THRESHOLD, SpeakerVoiceVerifier.DEFAULT_THRESHOLD).coerceIn(0.65f, 0.90f),
             sim1Name = rawSim1.ifBlank { DEFAULT_SIM1 },
             sim2Name = rawSim2.ifBlank { DEFAULT_SIM2 },
             wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD, false),
+            offlineAudioWakeEnabled = prefs.getBoolean(KEY_OFFLINE_AUDIO_WAKE, true),
+            floatingOverlayEnabled = prefs.getBoolean(KEY_FLOATING_OVERLAY, true),
             hdNaturalVoicePreferred = prefs.getBoolean(KEY_HD_NATURAL_VOICE, true),
             hybridCloudUrl = rawCloudUrl.ifBlank { DEFAULT_CLOUD_URL },
             hybridCloudEnabled = prefs.getBoolean(KEY_CLOUD_ENABLED, true),
@@ -79,9 +85,12 @@ class VoiceProfileManager(context: Context) {
             .putString(KEY_LOCALE, cleanedLocale)
             .putBoolean(KEY_SOUND_FX, config.soundEffectsEnabled)
             .putBoolean(KEY_OWNER_LOCK, config.ownerOnlyVoiceLock)
+            .putFloat(KEY_VOICE_THRESHOLD, config.voiceMatchThreshold.coerceIn(0.65f, 0.90f))
             .putString(KEY_SIM1_NAME, cleanedSim1)
             .putString(KEY_SIM2_NAME, cleanedSim2)
             .putBoolean(KEY_WAKE_WORD, config.wakeWordEnabled)
+            .putBoolean(KEY_OFFLINE_AUDIO_WAKE, config.offlineAudioWakeEnabled)
+            .putBoolean(KEY_FLOATING_OVERLAY, config.floatingOverlayEnabled)
             .putBoolean(KEY_HD_NATURAL_VOICE, config.hdNaturalVoicePreferred)
             .putString(KEY_CLOUD_URL, cleanedCloudUrl)
             .putBoolean(KEY_CLOUD_ENABLED, config.hybridCloudEnabled)
@@ -229,9 +238,12 @@ class VoiceProfileManager(context: Context) {
         private const val KEY_LOCALE = "speech_locale"
         private const val KEY_SOUND_FX = "sound_effects_enabled"
         private const val KEY_OWNER_LOCK = "owner_only_voice_lock"
+        private const val KEY_VOICE_THRESHOLD = "voice_match_threshold"
         private const val KEY_SIM1_NAME = "sim1_name"
         private const val KEY_SIM2_NAME = "sim2_name"
         private const val KEY_WAKE_WORD = "wake_word_enabled"
+        private const val KEY_OFFLINE_AUDIO_WAKE = "offline_audio_wake_enabled"
+        private const val KEY_FLOATING_OVERLAY = "floating_overlay_enabled"
         private const val KEY_HD_NATURAL_VOICE = "hd_natural_voice_preferred"
         private const val KEY_CLOUD_URL = "hybrid_cloud_url"
         private const val KEY_CLOUD_ENABLED = "hybrid_cloud_enabled"

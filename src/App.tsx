@@ -16,8 +16,11 @@ import {
   isMoodMusicPromptRequest,
   isNotificationSourceQuery,
   isPendingNotificationCheck,
+  isVideoRecordCommand,
+  isVideoStopCommand,
   parseDirectOnlineSongRequest,
   resolveSimSelection,
+  wantsFrontCamera,
   type PendingJarvisPrompt,
   type SimSlotConfig,
 } from './engine/jarvisConversation';
@@ -236,6 +239,15 @@ export default function App() {
   const [apiError, setApiError] = useState<string | null>(null);
   const [pendingConfirmCommand, setPendingConfirmCommand] = useState<VoiceCommand | null>(null);
   const [latestNotificationToast, setLatestNotificationToast] = useState<InboxItem | null>(null);
+  const [recordedClips, setRecordedClips] = useState<
+    Array<{
+      id: string;
+      filename: string;
+      camera: 'Front' | 'Back';
+      durationSec: number;
+      savedAt: string;
+    }>
+  >([]);
   const [screenState, setScreenState] = useState<PhoneScreenState>({ view: 'idle' });
   const [activeOverlay, setActiveOverlay] = useState<{
     statusLabel: string;
@@ -481,6 +493,88 @@ export default function App() {
     }, 1000);
     return () => window.clearInterval(intervalId);
   }, [hasRunningTimers, speakFeedback, voiceProfile.soundTheme, voiceProfile.speechVolume]);
+
+  // Live 1-second REC ticker while hands-free auto-start video recording is active
+  const isRecordingVideo = screenState.view === 'video_record';
+  useEffect(() => {
+    if (!isRecordingVideo) return;
+    const intervalId = window.setInterval(() => {
+      setScreenState((prev) =>
+        prev.view === 'video_record' ? { ...prev, elapsedSeconds: prev.elapsedSeconds + 1 } : prev
+      );
+    }, 1000);
+    return () => window.clearInterval(intervalId);
+  }, [isRecordingVideo]);
+
+  const handleFlipVideoCamera = useCallback(() => {
+    setScreenState((prev) =>
+      prev.view === 'video_record' ? { ...prev, useFrontCamera: !prev.useFrontCamera } : prev
+    );
+  }, []);
+
+  const handleStopVideoRecord = useCallback(
+    (utteranceLabel = 'Stop & Save Video') => {
+      if (screenState.view !== 'video_record') {
+        return false;
+      }
+      const durationSec = Math.max(1, screenState.elapsedSeconds);
+      const cameraLabel: 'Front' | 'Back' = screenState.useFrontCamera ? 'Front' : 'Back';
+      const now = new Date();
+      const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+        now.getDate()
+      ).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(
+        now.getMinutes()
+      ).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+      const filename = `Jarvis_${stamp}.mp4`;
+      const savedAt = now.toTimeString().slice(0, 5);
+
+      setRecordedClips((prev) => [
+        {
+          id: `clip-${Date.now()}`,
+          filename,
+          camera: cameraLabel,
+          durationSec,
+          savedAt,
+        },
+        ...prev,
+      ]);
+      setScreenState({ view: 'idle' });
+      const spokenReply = `Video recording band karke Gallery me save kar diya hai (${durationSec}s · ${filename}).`;
+      const timestamp = now.toTimeString().slice(0, 8);
+      setLogs((prev) => [
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp,
+          utterance: utteranceLabel,
+          replyText: spokenReply,
+          lockMode,
+          resultKind: 'ConversationSpoken',
+          source: 'local',
+          steps: [
+            {
+              stage: 'JarvisVideoRecorderActivity.stopAndSave',
+              outcome: 'pass',
+              detail: `Saved ${cameraLabel} camera clip (${durationSec}s) to MediaStore Movies/Jarvis/${filename}.`,
+            },
+          ],
+        },
+        ...prev.slice(0, 29),
+      ]);
+      if (voiceProfile.playSuccessChime) {
+        playAssistantChime('success', voiceProfile.soundTheme, voiceProfile.speechVolume);
+      }
+      speakFeedback(spokenReply);
+      setActiveOverlay({
+        statusLabel: 'Video Saved to Gallery',
+        transcript: utteranceLabel,
+        spokenResponse: spokenReply,
+        result: null,
+        isListening: false,
+      });
+      return true;
+    },
+    [lockMode, screenState, speakFeedback, voiceProfile]
+  );
 
   const handleRunRoutineDirect = useCallback(
     (routine: SmartRoutine, utteranceLabel?: string) => {
@@ -1192,6 +1286,8 @@ export default function App() {
           // break out of the reply prompt cleanly and execute the new command instead of sending it as a message.
           const isNewAssistantCommand =
             detectWakeWord(utterance, voiceProfile.assistantName).isWakeOnly ||
+            isVideoStopCommand(utterance) ||
+            isVideoRecordCommand(utterance) ||
             Boolean(matchSmartRoutine(utterance, routines)) ||
             Boolean(tryExecuteHardwareCommand(utterance, hardware)) ||
             Boolean(parseProductivityCommand(utterance, notes, calendarEvents)) ||
@@ -1229,7 +1325,7 @@ export default function App() {
         }
       }
 
-      // 2. Wake-word detection: "Hey Jarvis" -> immediately speaks "Yes Boss" & opens listening overlay
+      // 2. Wake-word detection: "Hey Jarvis" -> immediately speaks "Yes Boss, bataiye" & opens listening overlay
       const wakeCheck = detectWakeWord(utterance, voiceProfile.assistantName);
       if (wakeCheck.isWakeOnly) {
         if (voiceProfile.playWakeChime) {
@@ -1238,15 +1334,15 @@ export default function App() {
         const wakeAck = voiceProfile.greetingPrefix?.trim() || 'Yes Boss';
         recordJarvisTurn({
           statusLabel: `${voiceProfile.assistantName} · ${wakeAck} (Listening...)`,
-          spokenReply: `${wakeAck}! Boliye kya kaam karna hai?`,
+          spokenReply: `${wakeAck}, bataiye`,
           stage: 'WakeWordEngine',
-          detail: `Detected "${utterance}". Replied "${wakeAck}" and started command listening.`,
+          detail: `Detected "${utterance}". Replied "${wakeAck}, bataiye" and opened microphone for your command.`,
           isListening: true,
           quickReplies: [
             'Call Ram',
+            'Video record karo',
             'Play the music',
-            'Camera open karo',
-            'Koi pending notification hai?',
+            'Notifications padh ke batao',
           ],
         });
         return;
@@ -1289,7 +1385,44 @@ export default function App() {
         return;
       }
 
-      // 4. Camera direct launch ("Camera open karo" / "Open camera") - works online & offline
+      // 4a. Stop active hands-free video recording & save to Gallery ("Video stop karo" / "Save video")
+      if (isVideoStopCommand(effectiveUtterance)) {
+        const stopped = handleStopVideoRecord(utterance);
+        if (!stopped) {
+          recordJarvisTurn({
+            statusLabel: 'No Active Recording',
+            spokenReply: 'Abhi koi video recording chalu nahi hai.',
+            stage: 'JarvisVideoRecorderActivity',
+            detail: 'Stop requested while no video recording session was active.',
+          });
+        }
+        return;
+      }
+
+      // 4. Direct Auto-Start Video Recording ("Video record karo" / "Front camera se video record karo")
+      if (isVideoRecordCommand(effectiveUtterance)) {
+        const startedAt = new Date().toTimeString().slice(0, 5);
+        const useFrontCamera = wantsFrontCamera(effectiveUtterance);
+        setScreenState({
+          view: 'video_record',
+          startedAt,
+          useFrontCamera,
+          elapsedSeconds: 0,
+          savedClipsCount: recordedClips.length,
+        });
+        recordJarvisTurn({
+          statusLabel: `Auto-Recording (${useFrontCamera ? 'Front' : 'Back'} Camera)`,
+          spokenReply: useFrontCamera
+            ? 'Front camera se video recording start kar diya hai. Band karne ke liye boliye "Video stop karo".'
+            : 'Video recording start kar diya hai aur Gallery me save hoga. Band karne ke liye boliye "Video stop karo".',
+          stage: 'JarvisVideoRecorderActivity.Camera2',
+          detail: `Auto-started ${useFrontCamera ? 'Front' : 'Back'} Camera2 + MediaRecorder session -> Movies/Jarvis.`,
+          quickReplies: ['Video stop karo'],
+        });
+        return;
+      }
+
+      // 4b. Camera direct launch ("Camera open karo" / "Open camera") - works online & offline
       if (isCameraLaunchCommand(effectiveUtterance)) {
         const result = dispatchVoiceCommand(
           { type: 'OpenApp', appNameQuery: 'Camera' },
@@ -1789,6 +1922,7 @@ export default function App() {
       contacts,
       customRules,
       handleRunRoutineDirect,
+      handleStopVideoRecord,
       hardware,
       inbox,
       lockMode,
@@ -1798,6 +1932,7 @@ export default function App() {
       pendingConfirmCommand,
       pendingPrompt,
       permissions,
+      recordedClips.length,
       reminders,
       routines,
       simConfig,
@@ -1934,7 +2069,9 @@ export default function App() {
     }
     const greetingLine = applyGreetingPrefix('Haan boliye, main kya madad karoon?', voiceProfile, true);
     speakFeedback(greetingLine);
-    setScreenState({ view: 'idle' });
+    if (screenState.view !== 'app') {
+      setScreenState({ view: 'idle' });
+    }
     setActiveOverlay({
       statusLabel:
         lockMode === 'direct_boot'
@@ -2531,6 +2668,10 @@ export default function App() {
                 onDeleteCalendarEvent={(id) =>
                   setCalendarEvents((prev) => prev.filter((ev) => ev.id !== id))
                 }
+                onFlipVideoCamera={handleFlipVideoCamera}
+                onStopVideoRecord={() => {
+                  handleStopVideoRecord('Stop & Save Video');
+                }}
               />
             )}
 

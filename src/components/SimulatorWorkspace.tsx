@@ -178,6 +178,8 @@ interface SimulatorWorkspaceProps {
   onDeleteTimer: (id: string) => void;
   onAddCalendarEvent: (title: string, dateLabel: string, timeLabel: string, location: string) => void;
   onDeleteCalendarEvent: (id: string) => void;
+  onFlipVideoCamera: () => void;
+  onStopVideoRecord: () => void;
 }
 
 type InspectorTab =
@@ -294,6 +296,8 @@ export function SimulatorWorkspace({
   onDeleteTimer,
   onAddCalendarEvent,
   onDeleteCalendarEvent,
+  onFlipVideoCamera,
+  onStopVideoRecord,
 }: SimulatorWorkspaceProps) {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('trace');
   const [inboxFilter, setInboxFilter] = useState<InboxFilter>('all');
@@ -1470,6 +1474,8 @@ export function SimulatorWorkspace({
           onInstallUpdateNow={onStartInstallUpdate}
           onGrantUnknownSourcesAndInstall={onGrantUnknownSourcesAndInstall}
           onDismissUpdatePrompt={onDismissUpdatePrompt}
+          onFlipVideoCamera={onFlipVideoCamera}
+          onStopVideoRecord={onStopVideoRecord}
         />
       </div>
 

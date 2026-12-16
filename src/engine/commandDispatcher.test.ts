@@ -155,3 +155,45 @@ test('blocks direct emergency calls without CALL_PRIVILEGED system permission', 
   assert.equal(result.kind, 'Error');
   assert.match(result.spokenResponse, /CALL_PRIVILEGED/);
 });
+
+test('resolves Devanagari and slightly misspelled contact names via fuzzy matching', () => {
+  const ramDev = dispatchVoiceCommand(
+    { type: 'MakeCall', recipientQuery: 'राम' },
+    makeCtx(),
+    makeSnapshot()
+  );
+  assert.equal(ramDev.kind, 'CallPlaced');
+  if (ramDev.kind === 'CallPlaced') {
+    assert.equal(ramDev.contact.displayName, 'Ram Sharma');
+  }
+
+  const momDev = dispatchVoiceCommand(
+    { type: 'MakeCall', recipientQuery: 'मम्मी' },
+    makeCtx(),
+    makeSnapshot()
+  );
+  assert.equal(momDev.kind, 'CallPlaced');
+  if (momDev.kind === 'CallPlaced') {
+    assert.equal(momDev.contact.displayName, 'Mom');
+  }
+
+  const typoRam = dispatchVoiceCommand(
+    { type: 'MakeCall', recipientQuery: 'Ramm' },
+    makeCtx(),
+    makeSnapshot()
+  );
+  assert.equal(typoRam.kind, 'CallPlaced');
+  if (typoRam.kind === 'CallPlaced') {
+    assert.equal(typoRam.contact.displayName, 'Ram Sharma');
+  }
+
+  const typoPriya = dispatchVoiceCommand(
+    { type: 'MakeCall', recipientQuery: 'Priy' },
+    makeCtx(),
+    makeSnapshot()
+  );
+  assert.equal(typoPriya.kind, 'CallPlaced');
+  if (typoPriya.kind === 'CallPlaced') {
+    assert.equal(typoPriya.contact.displayName, 'Priya Nair');
+  }
+});

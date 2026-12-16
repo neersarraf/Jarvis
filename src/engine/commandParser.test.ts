@@ -71,3 +71,32 @@ test('parses morning briefing, alarms, reminders, media controls, and Hinglish c
   assert.deepEqual(parseVoiceCommand('haan'), { type: 'ConfirmAction' });
   assert.deepEqual(parseVoiceCommand('nahi'), { type: 'CancelAction' });
 });
+
+test('parses Yes Boss bataiye wake reply, Hinglish open-app, and read notifications', () => {
+  assert.deepEqual(parseVoiceCommand('Hey Jarvis'), {
+    type: 'ConversationalReply',
+    replyText: 'Yes Boss, bataiye',
+  });
+  assert.deepEqual(parseVoiceCommand('YouTube open karo'), {
+    type: 'OpenApp',
+    appNameQuery: 'YouTube',
+  });
+  assert.deepEqual(parseVoiceCommand('WhatsApp khol do'), {
+    type: 'OpenApp',
+    appNameQuery: 'WhatsApp',
+  });
+  assert.deepEqual(parseVoiceCommand('Notifications padh ke batao'), {
+    type: 'ReadInbox',
+    channel: 'all',
+    senderQuery: undefined,
+    unreadOnly: true,
+  });
+  assert.deepEqual(parseVoiceCommand('राम को कॉल लगाओ'), {
+    type: 'MakeCall',
+    recipientQuery: 'राम',
+  });
+  assert.deepEqual(parseVoiceCommand('Speaker par Ram ko call lagao'), {
+    type: 'MakeCall',
+    recipientQuery: 'Ram',
+  });
+});

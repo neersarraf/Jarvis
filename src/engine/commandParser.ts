@@ -35,8 +35,21 @@ const CANCEL_SET = new Set([
   'rehne do',
 ]);
 
-const CALL_REGEX = /^(?:call|dial|phone|ring)\s+(.+)$/i;
-const CALL_HINGLISH_REGEX = /^(.+?)\s+ko\s+(?:call|phone)\s+(?:lagao|laga do|karo|kar do)$/i;
+const CALL_REGEX = /^(?:call|dial|phone|ring)(?:\s+lagao|\s+karo)?\s+(.+)$/i;
+const CALL_HINGLISH_REGEX =
+  /^(.+?)\s+ko\s+(?:call|phone)\s+(?:lagao|laga do|karo|kar do|milao|mila do)$/i;
+const CALL_DEVANAGARI_REGEX =
+  /^(.+?)\s+को\s+(?:कॉल|फोन|फ़ोन)\s*(?:लगाओ|लगा\s*दो|करो|कर\s*दो|मिलाओ|मिला\s*दो)?$/i;
+
+function cleanCallRecipient(raw: string): string {
+  return raw
+    .replace(
+      /(?:\b(?:on\s+)?(?:loud)?speaker(?:\s+par|\s+pe|\s+mein|\s+me)?\b|स्पीकर\s*(?:पर|पे)?)/gi,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 const WHATSAPP_REGEX =
   /^(?:send\s+(?:a\s+)?)?whatsapp(?:\s+message)?\s+(?:to\s+)?(.+?)\s+(?:saying|that|message|:)\s+(.+)$/i;
@@ -47,7 +60,8 @@ const SMS_REGEX =
 const SMS_SHORT_REGEX = /^(?:text|sms)\s+(?:to\s+)?(\S+)\s+(.+)$/i;
 
 const OPEN_APP_REGEX = /^(?:open|launch|start)\s+(?:the\s+)?(.+?)(?:\s+app)?$/i;
-const OPEN_APP_HINGLISH_REGEX = /^(.+?)\s+(?:app\s+)?(?:kholo|khol do|open karo)$/i;
+const OPEN_APP_HINGLISH_REGEX =
+  /^(.+?)\s+(?:app\s+)?(?:kholo|khol do|open karo|open kar do|chalu karo|chalao)$/i;
 
 const REPLY_REGEX =
   /^reply\s+(?:to\s+)?(.+?)(?:'s\s+(?:mail|email|whatsapp|sms|message))?\s+(?:saying|that|with|:)\s+(.+)$/i;
@@ -67,10 +81,10 @@ const REMINDER_HINGLISH_REGEX =
   /^(?:(\d{1,2}(?::\d{2})?\s*(?:baje|am|pm)?)\s+)?(.+?)\s+ka\s+reminder\s+(?:set karo|laga do|lagao)$/i;
 
 const MEDIA_PLAY_REGEX =
-  /\b(play (?:the )?music|resume music|music play|gaana bajao|gaana play|youtube par .+ bajao|play .+ on youtube)\b/i;
-const MEDIA_PAUSE_REGEX = /\b(pause music|stop music|music band|gaana roko|music pause)\b/i;
-const MEDIA_NEXT_REGEX = /\b(next track|next song|agla gaana|skip track)\b/i;
-const MEDIA_PREV_REGEX = /\b(previous track|previous song|pichla gaana)\b/i;
+  /\b(play (?:the )?music|resume music|music play|gaana bajao|gana bajao|gaana play|gana play|song play karo|youtube par .+ bajao|play .+ on youtube)\b/i;
+const MEDIA_PAUSE_REGEX = /\b(pause music|stop music|music band|gaana roko|gana roko|music pause)\b/i;
+const MEDIA_NEXT_REGEX = /\b(next track|next song|agla gaana|agla gana|skip track)\b/i;
+const MEDIA_PREV_REGEX = /\b(previous track|previous song|pichla gaana|pichla gana)\b/i;
 
 function normalizeTime24(hourStr: string, minStr?: string, meridiem?: string, hint?: string): string {
   let hour = Number.parseInt(hourStr, 10);
@@ -95,7 +109,7 @@ function normalizeTime24(hourStr: string, minStr?: string, meridiem?: string, hi
  */
 export function parseVoiceCommand(rawInput: string): VoiceCommand {
   if (/^(?:hey\s+|ok\s+|okay\s+|hello\s+|hi\s+)?(?:jarvis|friday)[,!?.]*$/i.test(rawInput.trim())) {
-    return { type: 'ConversationalReply', replyText: 'Yes Boss' };
+    return { type: 'ConversationalReply', replyText: 'Yes Boss, bataiye' };
   }
   const normalized = rawInput.trim().replace(POLITE_PREFIX, '').trim();
   if (!normalized) {
@@ -191,6 +205,12 @@ export function parseVoiceCommand(rawInput: string): VoiceCommand {
     };
   }
 
+  // Hinglish open-app ("WhatsApp khol do", "YouTube open karo") BEFORE short WhatsApp regex
+  const appHiMatch = normalized.match(OPEN_APP_HINGLISH_REGEX);
+  if (appHiMatch) {
+    return { type: 'OpenApp', appNameQuery: appHiMatch[1].trim() };
+  }
+
   // WhatsApp BEFORE generic SMS/text
   const waMatch = normalized.match(WHATSAPP_REGEX) ?? normalized.match(WHATSAPP_SHORT_REGEX);
   if (waMatch) {
@@ -210,12 +230,15 @@ export function parseVoiceCommand(rawInput: string): VoiceCommand {
     };
   }
 
-  const callMatch = normalized.match(CALL_REGEX) ?? normalized.match(CALL_HINGLISH_REGEX);
+  const callMatch =
+    normalized.match(CALL_REGEX) ??
+    normalized.match(CALL_HINGLISH_REGEX) ??
+    normalized.match(CALL_DEVANAGARI_REGEX);
   if (callMatch) {
-    return { type: 'MakeCall', recipientQuery: callMatch[1].trim() };
+    return { type: 'MakeCall', recipientQuery: cleanCallRecipient(callMatch[1]) };
   }
 
-  const appMatch = normalized.match(OPEN_APP_REGEX) ?? normalized.match(OPEN_APP_HINGLISH_REGEX);
+  const appMatch = normalized.match(OPEN_APP_REGEX);
   if (appMatch) {
     return { type: 'OpenApp', appNameQuery: appMatch[1].trim() };
   }

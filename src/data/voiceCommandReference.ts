@@ -203,6 +203,16 @@ export const VOICE_COMMAND_REFERENCE: ReadonlyArray<VoiceCommandReferenceItem> =
     englishExample: 'Open camera',
   },
   {
+    id: 'video-record',
+    category: 'apps',
+    categoryLabel: 'Apps & Confirm',
+    actionTitle: 'Start Video Recording',
+    expectedCommandType: 'OpenApp',
+    lockBehavior: 'Direct VIDEO_CAMERA intent',
+    hinglishExample: 'Video record karo',
+    englishExample: 'Record a video',
+  },
+  {
     id: 'open-app',
     category: 'apps',
     categoryLabel: 'Apps & Confirm',

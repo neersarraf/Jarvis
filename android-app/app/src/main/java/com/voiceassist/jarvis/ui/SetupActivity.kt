@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -25,6 +26,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,6 +41,7 @@ import com.voiceassist.jarvis.BuildConfig
 import com.voiceassist.jarvis.engine.CustomTriggerRule
 import com.voiceassist.jarvis.engine.CustomTriggerStore
 import com.voiceassist.jarvis.engine.JarvisCommandEngine
+import com.voiceassist.jarvis.media.LocalMusicPlayer
 import com.voiceassist.jarvis.notifications.AssistantNotificationListenerService
 import com.voiceassist.jarvis.update.ApkCompatibilityResult
 import com.voiceassist.jarvis.update.AppUpdateManager
@@ -112,6 +115,10 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var sim1Input: EditText
     private lateinit var sim2Input: EditText
     private lateinit var wakeWordSwitch: SwitchCompat
+    private lateinit var offlineWakeSwitch: SwitchCompat
+    private lateinit var floatingOverlaySwitch: SwitchCompat
+    private lateinit var thresholdLabelText: TextView
+    private lateinit var thresholdSeekBar: SeekBar
     private lateinit var maleBtn: Button
     private lateinit var femaleBtn: Button
     private lateinit var langHinglishBtn: Button
@@ -125,12 +132,16 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var bgWakeServiceBtn: Button
     private var selectedGender: VoiceGender = VoiceGender.MALE
     private var selectedLocaleTag: String = "en-IN"
+    private var selectedThresholdPct: Int = 78
 
     // Tab 3: Permissions
     private lateinit var permMicStatus: TextView
     private lateinit var permPhoneStatus: TextView
     private lateinit var permSmsStatus: TextView
     private lateinit var permNotifAccessStatus: TextView
+    private lateinit var permOverlayStatus: TextView
+    private lateinit var permBatteryStatus: TextView
+    private lateinit var permAudioStorageStatus: TextView
     private lateinit var permInstallStatus: TextView
 
     // Tab 4: Updates
@@ -169,6 +180,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         selectedGender = currentProfile.gender
         selectedLocaleTag = currentProfile.speechLocaleTag
         wakeWordModeEnabled = currentProfile.wakeWordEnabled
+        selectedThresholdPct = (currentProfile.voiceMatchThreshold * 100f).toInt().coerceIn(65, 90)
 
         setContentView(buildRootLayout())
         selectTab(AppTab.JARVIS)
@@ -197,6 +209,8 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onResume() {
         super.onResume()
+        // Pause background recognizer while foreground UI is open so they never fight over the mic
+        JarvisWakeForegroundService.pauseForForegroundUi(this)
         refreshAllDynamicStatuses()
         if (wakeWordModeEnabled && !isListening) {
             startWakeWordStandby()
@@ -206,7 +220,20 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onPause() {
         super.onPause()
         isWakeListening = false
-        runCatching { speechRecognizer?.stopListening() }
+        isListening = false
+        runCatching { speechRecognizer?.cancel() }
+        runCatching { speechRecognizer?.destroy() }
+        speechRecognizer = null
+        // Seamlessly hand off "Hey Jarvis" listening to Background Wake Service when app is minimized/closed
+        if (wakeWordModeEnabled && hasPerm(Manifest.permission.RECORD_AUDIO)) {
+            if (JarvisWakeForegroundService.isRunning) {
+                JarvisWakeForegroundService.resumeAfterForegroundUi(this)
+            } else {
+                JarvisWakeForegroundService.start(this)
+            }
+        } else if (JarvisWakeForegroundService.isRunning) {
+            JarvisWakeForegroundService.resumeAfterForegroundUi(this)
+        }
     }
 
     override fun onRequestPermissionsResult(
@@ -518,24 +545,24 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         quickCard.addView(
             makeTwoColumnRow(
                 makeSmallButton("Hey Jarvis", "#059669") { executeCommand("Hey Jarvis") },
-                makeSmallButton("Camera Open", "#1E293B") { executeCommand("Camera open karo") }
+                makeSmallButton("Video Record", "#DC2626") { executeCommand("Video record karo") }
             )
         )
         quickCard.addView(
             makeTwoColumnRow(
-                makeSmallButton("Play Music (Mood)", "#1E293B") { executeCommand("Play the music") },
-                makeSmallButton("Morning Briefing", "#1E293B") { executeCommand("Morning briefing sunao") }
+                makeSmallButton("Camera Open", "#1E293B") { executeCommand("Camera open karo") },
+                makeSmallButton("Play Music (Mood)", "#1E293B") { executeCommand("Play the music") }
             )
         )
         quickCard.addView(
             makeTwoColumnRow(
-                makeSmallButton("Torch Toggle", "#1E293B") { executeCommand("Torch on karo") },
-                makeSmallButton("Good Night Routine", "#1E293B") { executeCommand("Good night Jarvis") }
+                makeSmallButton("Read Notifications", "#1E293B") { executeCommand("Notifications padh ke batao") },
+                makeSmallButton("Torch Toggle", "#1E293B") { executeCommand("Torch on karo") }
             )
         )
         quickCard.addView(
             makeTwoColumnRow(
-                makeSmallButton("Delhi Weather", "#1E293B") { executeCommand("Aaj Delhi ka mausam kaisa hai?") },
+                makeSmallButton("Good Night Routine", "#1E293B") { executeCommand("Good night Jarvis") },
                 makeSmallButton("Airport Route", "#1E293B") { executeCommand("Airport ka rasta dikhao") }
             )
         )
@@ -714,12 +741,49 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         personaCard.addView(soundFxSwitch)
 
         wakeWordSwitch = SwitchCompat(this).apply {
-            text = "Hey Jarvis Wake Mode (Bolne par 'Yes Boss' bol kar sunega)"
+            text = "Hey Jarvis Wake Mode (App band hone par bhi 'Yes Boss, bataiye' bol kar sunega)"
             setTextColor(Color.WHITE)
             isChecked = current.wakeWordEnabled
             layoutParams = marginTop(10)
         }
         personaCard.addView(wakeWordSwitch)
+
+        offlineWakeSwitch = SwitchCompat(this).apply {
+            text = "Offline Silent Audio Wake Engine (Zero beep + instant voice match on 'Hey Jarvis')"
+            setTextColor(Color.WHITE)
+            isChecked = current.offlineAudioWakeEnabled
+            layoutParams = marginTop(10)
+        }
+        personaCard.addView(offlineWakeSwitch)
+
+        floatingOverlaySwitch = SwitchCompat(this).apply {
+            text = "Floating Jarvis Listening Bar (WhatsApp/YouTube/Home ke upar dikhe)"
+            setTextColor(Color.WHITE)
+            isChecked = current.floatingOverlayEnabled
+            layoutParams = marginTop(10)
+        }
+        personaCard.addView(floatingOverlaySwitch)
+
+        thresholdLabelText = makeSubtext("Owner Voice Match Sensitivity: ${selectedThresholdPct}% (65% relaxed — 90% strict)")
+        personaCard.addView(thresholdLabelText)
+
+        thresholdSeekBar = SeekBar(this).apply {
+            max = 25 // 65..90
+            progress = (selectedThresholdPct - 65).coerceIn(0, 25)
+            layoutParams = marginTop(4)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    selectedThresholdPct = 65 + progress
+                    thresholdLabelText.text =
+                        "Owner Voice Match Sensitivity: ${selectedThresholdPct}% (65% relaxed — 90% strict)"
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    saveVoiceProfileFromUi(speakConfirmation = false)
+                }
+            })
+        }
+        personaCard.addView(thresholdSeekBar)
 
         hybridCloudSwitch = SwitchCompat(this).apply {
             text = "Hybrid Cloud AI + HD Human Voice (Online Search & Neural WAV, auto offline fallback)"
@@ -828,15 +892,51 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             "Lock screen ya power/home hold se Jarvis kholne ke liye"
         ) { openSettingsSafe(Settings.ACTION_VOICE_INPUT_SETTINGS) }.text = "OPEN SETTINGS"
 
+        permOverlayStatus = addPermissionRow(
+            listCard,
+            "6. Display Over Other Apps (Floating Bar & Launch)",
+            "App band hone par Floating Jarvis Bar, Call, Video aur Apps kholne ke liye ZAROORI"
+        ) {
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        android.net.Uri.parse("package:$packageName")
+                    )
+                )
+            }.onFailure { openSettingsSafe(Settings.ACTION_MANAGE_OVERLAY_PERMISSION) }
+        }
+
+        permBatteryStatus = addPermissionRow(
+            listCard,
+            "7. Battery Unrestricted (Always-On Background)",
+            "Screen off ya phone idle hone par Android Jarvis ko band na kare"
+        ) {
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        android.net.Uri.parse("package:$packageName")
+                    )
+                )
+            }.onFailure { openSettingsSafe(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS) }
+        }
+
+        permAudioStorageStatus = addPermissionRow(
+            listCard,
+            "8. Offline Music / Audio Storage Access",
+            "Phone me saved offline MP3 gaane direct play karne ke liye"
+        ) { requestCorePermissions() }
+
         permInstallStatus = addPermissionRow(
             listCard,
-            "6. Allow In-App APK Updates",
+            "9. Allow In-App APK Updates",
             "Naya version aane par app ke andar se direct install"
         ) { updateManager.openInstallPermissionSettings() }
 
         addPermissionRow(
             listCard,
-            "7. WhatsApp Helper (Optional)",
+            "10. WhatsApp Helper (Optional)",
             "Accessibility service — sirf agar auto-tap send chahiye"
         ) { openSettingsSafe(Settings.ACTION_ACCESSIBILITY_SETTINGS) }.text = "OPTIONAL"
 
@@ -916,9 +1016,12 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         refreshWakeModeButton()
         if (wakeWordModeEnabled) {
             startWakeWordStandby()
+            bgWakeServiceBtn.text = "BACKGROUND WAKE SERVICE: AUTO-ACTIVE ON MINIMIZE"
         } else {
             isWakeListening = false
             runCatching { speechRecognizer?.stopListening() }
+            JarvisWakeForegroundService.stop(this)
+            bgWakeServiceBtn.text = "START BACKGROUND WAKE SERVICE"
             updateMicButtonState(false, "Wake mode off. Tap mic to speak.")
         }
     }
@@ -943,20 +1046,26 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun verifyOwnerThenListen() {
         profileManager.playCue(SoundCue.WAKE)
-        updateMicButtonState(true, "Owner Voice Check: Boliye 'Hey Jarvis' (1.6 sec)...")
+        updateMicButtonState(true, "Owner Voice Check: Boliye 'Hey Jarvis' (1.5 sec)...")
         uiScope.launch {
-            when (val capture = voiceRecorder.recordSample(durationMs = 1600)) {
+            when (val capture = voiceRecorder.recordSample(durationMs = 1500)) {
                 is VoiceCaptureResult.Error -> {
                     updateMicButtonState(false, capture.message)
                     profileManager.playCue(SoundCue.ERROR)
                 }
 
                 is VoiceCaptureResult.Success -> {
-                    val result = voiceVerifier.verify(capture.pcmSamples)
+                    val cfg = profileManager.load()
+                    val result = voiceVerifier.verify(capture.pcmSamples, cfg.voiceMatchThreshold)
                     val pct = (result.similarity * 100).toInt()
                     if (result.verified) {
-                        updateMicButtonState(true, "Owner verified ($pct%). Ab apna command boliye...")
-                        startSpeechRecognition(forWakeWord = false)
+                        val ack = cfg.greetingPrefix.ifBlank { "Yes Boss" }
+                        val line = "$ack, bataiye"
+                        updateMicButtonState(true, "Owner verified ($pct%) — $line (Mic opening...)")
+                        replyBadgeText.text = "OWNER VERIFIED ($pct%)"
+                        replyBodyText.text = line
+                        lastSpokenReply = line
+                        speakLocalTts(line, autoListenAfter = true)
                     } else {
                         profileManager.playCue(SoundCue.ERROR)
                         val rejectMsg = "Sorry, voice match nahi hua ($pct%). Sirf owner ki awaaz se command chalega."
@@ -992,7 +1101,12 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         runCatching {
             speechRecognizer?.destroy()
-            val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            val systemComp = JarvisWakeForegroundService.resolveSystemRecognizerComponent(this)
+            val recognizer = if (systemComp != null) {
+                SpeechRecognizer.createSpeechRecognizer(this, systemComp)
+            } else {
+                SpeechRecognizer.createSpeechRecognizer(this)
+            }
             speechRecognizer = recognizer
             recognizer.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
@@ -1047,9 +1161,14 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     if (forWakeWord) {
                         val lower = spoken.lowercase()
                         val assistant = profileManager.assistantDisplayName().lowercase()
-                        if (lower.contains("jarvis") || lower.contains("friday") || lower.contains(assistant)) {
-                            commandInput.setText(spoken)
-                            executeCommand(spoken)
+                        if (lower.contains("jarvis") || lower.contains("jarvish") || lower.contains("friday") || lower.contains("जार्विस") || lower.contains(assistant)) {
+                            val profile = profileManager.load()
+                            if (profile.ownerOnlyVoiceLock && voiceVerifier.isEnrolled()) {
+                                verifyOwnerThenListen()
+                            } else {
+                                commandInput.setText(spoken)
+                                executeCommand(spoken)
+                            }
                         } else if (wakeWordModeEnabled) {
                             mainHandler.postDelayed({ startWakeWordStandby() }, 350)
                         }
@@ -1277,15 +1396,17 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
 
                 is VoiceCaptureResult.Success -> {
-                    val match = voiceVerifier.verify(res.pcmSamples)
+                    val threshold = profileManager.load().voiceMatchThreshold
+                    val thresholdPct = (threshold * 100).toInt()
+                    val match = voiceVerifier.verify(res.pcmSamples, threshold)
                     val pct = (match.similarity * 100).toInt()
                     if (match.verified) {
                         profileManager.playCue(SoundCue.CONFIRM)
-                        enrollmentStatusText.text = "MATCHED! Owner Voice Verified ($pct%)"
+                        enrollmentStatusText.text = "MATCHED! Owner Voice Verified ($pct% >= $thresholdPct%)"
                         speak(profileManager.formatReply("Aapki awaaz match ho gayi hai, $pct percent score."))
                     } else {
                         profileManager.playCue(SoundCue.ERROR)
-                        enrollmentStatusText.text = "REJECTED! Voice mismatch ($pct% < 80%)"
+                        enrollmentStatusText.text = "REJECTED! Voice mismatch ($pct% < $thresholdPct%)"
                         speak("Voice match nahi hua, $pct percent.")
                     }
                 }
@@ -1300,9 +1421,12 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             speechLocaleTag = selectedLocaleTag,
             soundEffectsEnabled = soundFxSwitch.isChecked,
             ownerOnlyVoiceLock = ownerLockSwitch.isChecked && voiceVerifier.isEnrolled(),
+            voiceMatchThreshold = (selectedThresholdPct / 100f).coerceIn(0.65f, 0.90f),
             sim1Name = sim1Input.text.toString().ifBlank { "Personal" },
             sim2Name = sim2Input.text.toString().ifBlank { "Office" },
             wakeWordEnabled = wakeWordSwitch.isChecked,
+            offlineAudioWakeEnabled = offlineWakeSwitch.isChecked,
+            floatingOverlayEnabled = floatingOverlaySwitch.isChecked,
             hdNaturalVoicePreferred = hdVoiceSwitch.isChecked,
             hybridCloudUrl = cloudUrlInput.text.toString().trim(),
             hybridCloudEnabled = hybridCloudSwitch.isChecked,
@@ -1526,7 +1650,16 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         setBadge(permPhoneStatus, hasPerm(Manifest.permission.READ_CONTACTS) && hasPerm(Manifest.permission.CALL_PHONE))
         setBadge(permSmsStatus, hasPerm(Manifest.permission.SEND_SMS))
         setBadge(permNotifAccessStatus, isNotificationListenerEnabled())
+        setBadge(permOverlayStatus, Settings.canDrawOverlays(this))
+        setBadge(permBatteryStatus, isBatteryOptimizationIgnored())
+        setBadge(permAudioStorageStatus, LocalMusicPlayer.hasAudioPermission(this))
         setBadge(permInstallStatus, updateManager.canInstallPackages())
+    }
+
+    private fun isBatteryOptimizationIgnored(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val pm = getSystemService(PowerManager::class.java) ?: return false
+        return pm.isIgnoringBatteryOptimizations(packageName)
     }
 
     private fun setBadge(view: TextView, granted: Boolean) {
@@ -1545,6 +1678,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun requestCorePermissions() {
         val perms = mutableListOf(
             Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.CAMERA,
             Manifest.permission.CALL_PHONE,
             Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.READ_CONTACTS,
@@ -1553,6 +1687,9 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
+            perms.add(Manifest.permission.READ_MEDIA_AUDIO)
+        } else {
+            perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
         val missing = perms.filter { !hasPerm(it) }
         if (missing.isEmpty()) {
@@ -1676,7 +1813,8 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun speak(text: String, autoListenAfter: Boolean = false) {
         val cfg = profileManager.load()
-        if (cfg.hybridCloudEnabled && cfg.hdNaturalVoicePreferred && cfg.hybridCloudUrl.startsWith("https://")) {
+        // Use instant zero-latency local TTS whenever we need to open the command mic right after speaking ("Yes Boss, bataiye")
+        if (!autoListenAfter && cfg.hybridCloudEnabled && cfg.hdNaturalVoicePreferred && cfg.hybridCloudUrl.startsWith("https://")) {
             uiScope.launch {
                 val playedHd = cloudBridge.speakWithHdVoice(
                     baseUrl = cfg.hybridCloudUrl,

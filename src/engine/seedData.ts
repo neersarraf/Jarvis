@@ -218,12 +218,12 @@ export const SEED_APPS: InstalledAppRecord[] = [
 export const QUICK_COMMANDS = [
   { label: 'Hey Jarvis', utterance: 'Hey Jarvis' },
   { label: 'Call Ram', utterance: 'Call Ram' },
+  { label: 'Video Record', utterance: 'Video record karo' },
   { label: 'Play Music', utterance: 'Play the music' },
   { label: 'Camera Open', utterance: 'Camera open karo' },
-  { label: 'Pending Notif?', utterance: 'Koi pending notification hai?' },
+  { label: 'Read Notifs', utterance: 'Notifications padh ke batao' },
   { label: 'Torch On', utterance: 'Torch on karo' },
   { label: 'Good Night', utterance: 'Good night Jarvis' },
-  { label: 'Delhi Weather', utterance: 'Aaj Delhi ka mausam kaisa hai?' },
   { label: '5m Timer', utterance: '5 minute ka timer lagao' },
   { label: 'Navigate Office', utterance: 'Airport ka rasta dikhao' },
 ];
