@@ -40,6 +40,7 @@ import android.widget.Spinner
 import com.voiceassist.jarvis.BuildConfig
 import com.voiceassist.jarvis.engine.CustomTriggerRule
 import com.voiceassist.jarvis.engine.CustomTriggerStore
+import com.voiceassist.jarvis.engine.HinglishNaturalUnderstanding
 import com.voiceassist.jarvis.engine.JarvisCommandEngine
 import com.voiceassist.jarvis.media.LocalMusicPlayer
 import com.voiceassist.jarvis.notifications.AssistantNotificationListenerService
@@ -570,6 +571,17 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 makeSmallButton("Good Night Routine", "#1E293B") { executeCommand("Good night Jarvis") },
                 makeSmallButton("Airport Route", "#1E293B") { executeCommand("Airport ka rasta dikhao") }
             )
+        )
+        quickCard.addView(
+            makeTwoColumnRow(
+                makeSmallButton("Selfie Lo", "#1E293B") { executeCommand("Selfie lo") },
+                makeSmallButton("Phone Health", "#1E293B") { executeCommand("Phone health batao") }
+            )
+        )
+        quickCard.addView(
+            makeButton("All Voice Commands Guide (50+ Examples)", "#4F46E5") {
+                showAllCommandsGuideDialog()
+            }
         )
         customRulesButton = makeButton("Custom Voice Rules (2)", "#0F766E") {
             showCustomRulesManagerDialog()
@@ -1496,6 +1508,38 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val rules = customTriggerStore.loadRules()
         val activeCount = rules.count { it.enabled }
         customRulesButton.text = "Custom Voice Rules ($activeCount active / ${rules.size})"
+    }
+
+    private fun showAllCommandsGuideDialog() {
+        val categories = HinglishNaturalUnderstanding.COMMAND_GUIDE_CATEGORIES
+        val categoryLabels = categories.map { (title, examples) ->
+            "$title (${examples.size} commands)"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Jarvis Voice Commands (Hindi / Hinglish / English)")
+            .setItems(categoryLabels) { _, which ->
+                if (which !in categories.indices) return@setItems
+                val (title, examples) = categories[which]
+                showCategoryCommandsDialog(title, examples)
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showCategoryCommandsDialog(categoryTitle: String, examples: List<String>) {
+        val items = examples.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("$categoryTitle (Tap to Run)")
+            .setItems(items) { _, idx ->
+                if (idx !in examples.indices) return@setItems
+                val phrase = examples[idx]
+                commandInput.setText(phrase)
+                executeCommand(phrase)
+            }
+            .setNegativeButton("Back") { _, _ -> showAllCommandsGuideDialog() }
+            .setPositiveButton("Close", null)
+            .show()
     }
 
     private fun showCustomRulesManagerDialog() {

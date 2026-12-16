@@ -57,6 +57,29 @@ class PersonalProductivityStore(private val context: Context) {
         return item
     }
 
+    fun clearNotes(category: String? = null): Int {
+        val current = loadNotes()
+        val remaining = if (category == null) emptyList() else current.filter { it.category != category }
+        val removed = current.size - remaining.size
+        saveNotes(remaining)
+        return removed
+    }
+
+    fun deleteLatestNote(category: String? = null): SavedNoteItem? {
+        val current = loadNotes().toMutableList()
+        val idx = if (category == null) 0 else current.indexOfFirst { it.category == category }
+        if (idx !in current.indices) return null
+        val removed = current.removeAt(idx)
+        saveNotes(current)
+        return removed
+    }
+
+    fun searchNotes(query: String): List<SavedNoteItem> {
+        val q = query.trim().lowercase(Locale.ROOT)
+        if (q.isBlank()) return emptyList()
+        return loadNotes().filter { it.content.lowercase(Locale.ROOT).contains(q) }
+    }
+
     private fun saveNotes(items: List<SavedNoteItem>) {
         val arr = JSONArray()
         for (item in items) {
@@ -106,6 +129,25 @@ class PersonalProductivityStore(private val context: Context) {
                 val webUri = Uri.parse(
                     "https://www.google.com/maps/dir/?api=1&destination=${Uri.encode(destination.trim())}"
                 )
+                context.startActivity(Intent(Intent.ACTION_VIEW, webUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    fun launchNearbyPlacesSearch(placeQuery: String): Boolean {
+        val encoded = Uri.encode("${placeQuery.trim()} near me")
+        val geoUri = Uri.parse("geo:0,0?q=$encoded")
+        val mapsIntent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+            setPackage("com.google.android.apps.maps")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(mapsIntent)
+            true
+        }.getOrElse {
+            runCatching {
+                val webUri = Uri.parse("https://www.google.com/maps/search/?api=1&query=$encoded")
                 context.startActivity(Intent(Intent.ACTION_VIEW, webUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 true
             }.getOrDefault(false)

@@ -2,6 +2,8 @@ package com.voiceassist.jarvis.engine
 
 import android.Manifest
 import android.app.SearchManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -58,10 +60,11 @@ class JarvisCommandEngine(
 
     private val remindersPrefs = context.getSharedPreferences("jarvis_reminders", Context.MODE_PRIVATE)
     private var pendingPrompt: PendingPrompt? = null
+    private var lastSpokenResponse: String = ""
 
     fun isLiveWebOrWeatherQuery(utterance: String): Boolean {
-        val lower = utterance.trim().lowercase(Locale.ROOT)
-        return Regex("\\b(weather|mausam|baarish|rain|temperature|forecast|news|khabar|headlines|cricket|match|score|ipl|gold\\s*rate|dollar\\s*rate|google\\s+karo|search\\s+google|who\\s+is|who\\s+won)\\b")
+        val lower = HinglishNaturalUnderstanding.normalize(utterance).lowercase(Locale.ROOT)
+        return Regex("\\b(weather|mausam|baarish|rain|temperature|forecast|news|khabar|headlines|cricket|match|score|ipl|gold\\s*rate|dollar\\s*rate|who\\s+is|who\\s+won)\\b")
             .containsMatchIn(lower)
     }
 
@@ -70,7 +73,19 @@ class JarvisCommandEngine(
     }
 
     fun execute(rawUtterance: String, allowCustomRules: Boolean = true): JarvisActionOutput {
-        val cleaned = rawUtterance.trim()
+        val out = executeInternal(rawUtterance, allowCustomRules, allowCompoundSplit = true)
+        if (out.spokenText.isNotBlank()) {
+            lastSpokenResponse = out.spokenText
+        }
+        return out
+    }
+
+    private fun executeInternal(
+        rawUtterance: String,
+        allowCustomRules: Boolean,
+        allowCompoundSplit: Boolean
+    ): JarvisActionOutput {
+        val cleaned = HinglishNaturalUnderstanding.normalize(rawUtterance)
         if (cleaned.isEmpty()) {
             return ok("Haan boliye, main sun raha hoon.", "Ready")
         }
@@ -97,12 +112,36 @@ class JarvisCommandEngine(
         }
 
         val rawLower = cleaned.lowercase(Locale.ROOT)
-        val wakeMatch = Regex("^(hey\\s+|ok\\s+|okay\\s+|hello\\s+|hi\\s+|suno\\s+)?(jarvis|friday)[,!?.\\s]*")
+        val wakeMatch = Regex("^(hey\\s+|ok\\s+|okay\\s+|hello\\s+|hi\\s+|suno\\s+)?(jarvis|jarvish|friday)[,!?.\\s]*")
             .find(rawLower)
         val lower = if (wakeMatch != null) {
             rawLower.removeRange(wakeMatch.range).trim()
         } else {
             rawLower
+        }
+        val cleanedNoWake = if (wakeMatch != null) {
+            cleaned.substring(wakeMatch.range.last + 1).trim()
+        } else {
+            cleaned
+        }
+
+        // Compound multi-command execution ("Torch on karo aur brightness full karo")
+        if (allowCompoundSplit && lower.isNotBlank()) {
+            val subCommands = HinglishNaturalUnderstanding.splitCompoundCommands(cleanedNoWake)
+            if (subCommands.size > 1) {
+                val results = subCommands.map { sub ->
+                    executeInternal(sub, allowCustomRules = allowCustomRules, allowCompoundSplit = false)
+                }
+                val combinedText = results.joinToString(" ") { r ->
+                    r.spokenText.removePrefix("${profileManager.load().greetingPrefix}, ").trim()
+                }
+                val allOk = results.all { it.success }
+                return JarvisActionOutput(
+                    spokenText = profileManager.formatReply(combinedText),
+                    statusBadge = "${results.size} Actions Done",
+                    success = allOk
+                )
+            }
         }
 
         // Wake-word only ("Hey Jarvis") -> immediately says "Yes Boss, bataiye" and listens for command!
@@ -127,6 +166,28 @@ class JarvisCommandEngine(
             )
         }
 
+        // 0B. Repeat Last Reply ("Dobara bolo" / "Repeat")
+        if (Regex("^(repeat|dobara\\s+bolo|phir\\s+se\\s+bolo|kya\\s+bola|repeat\\s+that|say\\s+again)$").matches(lower)) {
+            val prev = lastSpokenResponse
+            return if (prev.isNotBlank()) {
+                JarvisActionOutput(spokenText = prev, statusBadge = "Repeated", success = true)
+            } else {
+                ok("Abhi maine koi pichla jawab nahi diya hai.", "Nothing to Repeat")
+            }
+        }
+
+        // 0C. Interactive Capability Guide ("Help" / "Kya kar sakte ho" / "Commands batao")
+        if (Regex("\\b(help|commands?\\s+batao|kya\\s+kar\\s+sakte|what\\s+can\\s+you\\s+do|features?\\s+batao)\\b").containsMatchIn(lower)) {
+            return JarvisActionOutput(
+                spokenText = profileManager.formatReply(
+                    "Main calls, redial, WhatsApp, SMS, email, auto video recording, selfie, audio memo, YouTube aur offline songs, torch, DND, volume, brightness, math calculator, unit converter, Amazon/Flipkart/YouTube search, nearby maps, notes, alarms, aur smart routines chala sakta hoon. Ek saath 2 commands 'aur' bolkar bhi de sakte hain!"
+                ),
+                statusBadge = "25+ Voice Commands",
+                success = true,
+                quickReplies = listOf("Torch on karo aur brightness full karo", "250 plus 480 kitna hota hai", "Paas me petrol pump dikhao", "Phone health batao", "Selfie lo", "Ek joke sunao")
+            )
+        }
+
         // 1A. Video Recording Stop ("Video stop karo" / "Recording band karo")
         if (isVideoStopIntent(lower)) {
             return if (JarvisVideoRecorderActivity.stopActive(context)) {
@@ -141,15 +202,23 @@ class JarvisCommandEngine(
             return handleVideoRecord(lower)
         }
 
-        // 1B. Camera Direct Launch ("Camera open karo" / "Open camera")
+        // 1A-3. Audio / Voice Memo Recording ("Audio record karo" / "Voice memo banao")
+        if (isAudioRecordIntent(lower)) {
+            return handleAudioRecord()
+        }
+
+        // 1B. Selfie & Photo Capture ("Selfie lo" / "Photo khicho" / "Camera open karo")
+        if (isSelfieOrPhotoIntent(lower)) {
+            return handleSelfieOrPhoto(lower)
+        }
         if (isCameraLaunchIntent(lower)) {
             return handleOpenCamera()
         }
 
-        // 1B. Multi-Step Smart Routines (Good Morning, Office Focus, Driving Mode, Good Night)
+        // 1B-2. Multi-Step Smart Routines (Good Morning, Office Focus, Driving Mode, Good Night)
         tryExecuteSmartRoutine(lower)?.let { return it }
 
-        // 1C. Offline Device & Hardware Controls (Torch, DND, Ringer, Brightness, Wi-Fi, Bluetooth, Battery)
+        // 1C. Offline Device & Hardware Controls (Torch, DND, Ringer, Brightness, Volume, Mute, Auto-Rotate, Settings, Storage/RAM Health)
         hardwareController.tryHandleCommand(lower)?.let { hw ->
             return JarvisActionOutput(
                 spokenText = profileManager.formatReply(hw.spokenText),
@@ -158,11 +227,41 @@ class JarvisCommandEngine(
             )
         }
 
-        // 1D. Notes, Shopping List & Calendar Events
-        tryHandleProductivity(cleaned, lower)?.let { return it }
+        // 1D. Notes, Shopping List (Add/Read/Clear/Delete/Search) & Calendar Events
+        tryHandleProductivity(cleanedNoWake, lower)?.let { return it }
 
-        // 1E. Turn-by-Turn Google Maps Navigation
-        tryHandleNavigation(cleaned)?.let { return it }
+        // 1E. Turn-by-Turn Google Maps Navigation & Nearby Places Search
+        tryHandleNearbyPlaces(cleanedNoWake, lower)?.let { return it }
+        tryHandleNavigation(cleanedNoWake)?.let { return it }
+
+        // 1F. Emergency SOS Helper ("Emergency help" / "SOS" / "Police / Ambulance number")
+        tryHandleEmergencySos(lower)?.let { return it }
+
+        // 1G. Clipboard Copy & Quick Share ("Copy karo ..." / "Share karo ...")
+        tryHandleClipboardOrShare(cleanedNoWake, lower)?.let { return it }
+
+        // 1H. Quick Voice Search on YouTube, Google, Play Store, Amazon & Flipkart
+        tryHandleWebOrAppSearch(cleanedNoWake, lower)?.let { return it }
+
+        // 1I. Offline Voice Calculator & Unit Converter
+        HinglishNaturalUnderstanding.tryConvertUnits(cleanedNoWake)?.let { (msg, badge) ->
+            return ok(msg, badge)
+        }
+        HinglishNaturalUnderstanding.tryEvaluateMath(cleanedNoWake)?.let { (msg, badge) ->
+            return ok(msg, badge)
+        }
+
+        // 1J. Contact Phone Number Lookup ("Mom ka number batao")
+        tryHandleContactNumberLookup(cleanedNoWake, lower)?.let { return it }
+
+        // 1K. Redial Last Call / Call Back Missed Call
+        tryHandleRedialOrCallback(lower)?.let { return it }
+
+        // 1L. Quick Email Compose ("Email bhejo Rahul ko ...")
+        tryHandleEmailCompose(cleanedNoWake, lower)?.let { return it }
+
+        // 1M. Show Alarms / Timers ("Alarms dikhao" / "Timers dikhao")
+        tryHandleShowClockPanels(lower)?.let { return it }
 
         // 2. Notification Readout vs Privacy-First Pending Check
         if (isExplicitReadNotificationIntent(lower)) {
@@ -237,7 +336,7 @@ class JarvisCommandEngine(
             val timeStr = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
             return ok("Abhi $timeStr baj rahe hain.", "Time")
         }
-        if (lower.contains("date") || lower.contains("aaj kya tarikh") || lower.contains("din kya")) {
+        if (lower.contains("date") || lower.contains("aaj kya tarikh") || lower.contains("din kya") || lower.contains("kaunsa din")) {
             val dateStr = SimpleDateFormat("EEEE, d MMMM yyyy", Locale.getDefault()).format(Date())
             return ok("Aaj $dateStr hai.", "Date")
         }
@@ -246,9 +345,18 @@ class JarvisCommandEngine(
             return ok("Phone ki battery abhi $pct percent hai.", "Battery $pct%")
         }
 
-        return ok(
-            "Maine suna: $cleaned. Aap bol sakte hain: Call Ram, Torch on karo, Good night Jarvis, Shopping list me doodh add karo, Airport ka rasta dikhao, ya Aaj Delhi ka mausam kaisa hai?",
-            "Jarvis Help"
+        // 14. Fun, Coin Toss, Dice Roll, Jokes, Motivation & Natural Small-Talk
+        HinglishNaturalUnderstanding.tryFunOrSmallTalk(lower, profileManager.assistantDisplayName())?.let { (msg, badge) ->
+            return ok(msg, badge)
+        }
+
+        return JarvisActionOutput(
+            spokenText = profileManager.formatReply(
+                "Maine suna: $cleanedNoWake. Aap 'Help' bolkar sab commands dekh sakte hain — jaise Call Ram, Redial, Selfie lo, 250 plus 480, Amazon par shoes search karo, ya Paas me ATM dikhao."
+            ),
+            statusBadge = "Jarvis Help",
+            success = true,
+            quickReplies = listOf("Help", "Phone health batao", "Selfie lo", "Ek joke sunao")
         )
     }
 
@@ -285,6 +393,49 @@ class JarvisCommandEngine(
     }
 
     private fun tryHandleProductivity(cleaned: String, lower: String): JarvisActionOutput? {
+        // Clear Shopping List / Notes ("Shopping list clear karo" / "Saare notes delete karo")
+        if (Regex("\\b(clear|empty|khaali|khali|delete\\s+all|saare\\s+delete|sab\\s+hatao)\\b").containsMatchIn(lower) &&
+            Regex("\\b(shopping\\s*list|grocery|notes?|to-?do)\\b").containsMatchIn(lower)
+        ) {
+            val cat = when {
+                lower.contains("shopping") || lower.contains("grocery") -> "shopping"
+                lower.contains("to-do") || lower.contains("todo") -> "todo"
+                else -> null
+            }
+            val removed = productivityStore.clearNotes(cat)
+            val label = cat ?: "all"
+            return ok("$label list se $removed items clear kar diye hain.", "Cleared ($removed)")
+        }
+
+        // Delete Latest Note / Shopping Item ("Last note delete karo" / "Aakhri item hatao")
+        if (Regex("\\b(delete|remove|hatao)\\b").containsMatchIn(lower) &&
+            Regex("\\b(last|latest|aakhri|pichla)\\b").containsMatchIn(lower) &&
+            Regex("\\b(note|item|shopping|to-?do)\\b").containsMatchIn(lower)
+        ) {
+            val cat = if (lower.contains("shopping")) "shopping" else null
+            val removed = productivityStore.deleteLatestNote(cat)
+            return if (removed != null) {
+                ok("Last item \"${removed.content}\" delete kar diya hai.", "Item Deleted")
+            } else {
+                ok("Delete karne ke liye koi saved item nahi mila.", "List Empty")
+            }
+        }
+
+        // Search Saved Notes ("Notes me charger dhundo" / "Search notes for bill")
+        val noteSearchHi = Regex("notes?\\s+me\\s+(.+?)\\s+(?:dhundo|search|find)\\b", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.trim()
+        val noteSearchEn = Regex("search\\s+notes?\\s+(?:for\\s+)?(.+)$", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.trim()
+        val noteQuery = noteSearchHi ?: noteSearchEn
+        if (!noteQuery.isNullOrBlank()) {
+            val found = productivityStore.searchNotes(noteQuery)
+            return if (found.isEmpty()) {
+                ok("Notes me \"$noteQuery\" se juda koi item nahi mila.", "No Match")
+            } else {
+                ok("\"$noteQuery\" ke liye ${found.size} note mile: ${found.take(3).joinToString(", ") { it.content }}.", "Found ${found.size}")
+            }
+        }
+
         // Read Shopping List / Notes
         if (Regex("\\b(read|sunao|batao|show|dikhao|kya\\s+hai)\\b").containsMatchIn(lower) &&
             Regex("\\b(shopping\\s*list|grocery|notes?|to-?do)\\b").containsMatchIn(lower)
@@ -432,6 +583,326 @@ class JarvisCommandEngine(
                 handleOpenCamera()
             }
         }
+    }
+
+    private fun isAudioRecordIntent(lower: String): Boolean {
+        val hasAudio = lower.contains("audio") || lower.contains("voice memo") || lower.contains("voice note") || lower.contains("sound record")
+        if (!hasAudio) return false
+        return lower.contains("record") || lower.contains("banao") || lower.contains("start") || lower.contains("chalu") || lower.contains("karo")
+    }
+
+    private fun handleAudioRecord(): JarvisActionOutput {
+        val recordIntent = Intent(MediaStore.Audio.Media.RECORD_SOUND_ACTION).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(recordIntent)
+            ok("Voice recorder khol diya hai — apna audio memo record karein.", "Audio Recorder")
+        }.getOrElse {
+            handleOpenApp("open recorder")
+        }
+    }
+
+    private fun isSelfieOrPhotoIntent(lower: String): Boolean {
+        if (isVideoRecordIntent(lower) || isVideoStopIntent(lower)) return false
+        return Regex("\\b(selfie|photo\\s+khicho|photo\\s+lo|take\\s+a?\\s*photo|click\\s+a?\\s*photo|take\\s+a?\\s*selfie|picture\\s+lo)\\b")
+            .containsMatchIn(lower)
+    }
+
+    private fun handleSelfieOrPhoto(lower: String): JarvisActionOutput {
+        val isSelfie = lower.contains("selfie") || lower.contains("front") || lower.contains("aage")
+        val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (isSelfie) {
+                putExtra("android.intent.extras.CAMERA_FACING", 1)
+                putExtra("android.intent.extras.LENS_FACING_FRONT", 1)
+                putExtra("android.intent.extra.USE_FRONT_CAMERA", true)
+            }
+        }
+        return runCatching {
+            context.startActivity(intent)
+            if (isSelfie) {
+                ok("Front selfie camera khol diya hai — smile Boss!", "Selfie Camera")
+            } else {
+                ok("Photo camera khol diya hai.", "Photo Camera")
+            }
+        }.getOrElse {
+            handleOpenCamera()
+        }
+    }
+
+    private fun tryHandleNearbyPlaces(cleaned: String, lower: String): JarvisActionOutput? {
+        val patterns = listOf(
+            Regex("(?:paas\\s+me|mere\\s+paas|nazdeek|najdeek|near\\s+me|nearby|nearest)\\s+(.+?)(?:\\s+(?:dikhao|batao|kahan\\s+hai|dhundo|find|search|show))?$", RegexOption.IGNORE_CASE),
+            Regex("^(?:find|search|show)?\\s*(.+?)\\s+(?:near\\s+me|nearby|paas\\s+me)(?:\\s+(?:dikhao|batao))?$", RegexOption.IGNORE_CASE)
+        )
+        for (p in patterns) {
+            val place = p.find(cleaned)?.groupValues?.getOrNull(1)
+                ?.replace(Regex("\\b(dikhao|batao|dhundo|find|show|please|kahan\\s+hai)\\b", RegexOption.IGNORE_CASE), "")
+                ?.trim()
+            if (!place.isNullOrBlank() && place.length >= 2) {
+                val okLaunch = productivityStore.launchNearbyPlacesSearch(place)
+                return if (okLaunch) {
+                    ok("Google Maps par aapke paas \"$place\" dikha raha hoon.", "Nearby: $place")
+                } else {
+                    fail("Google Maps open nahi ho paya.", "Maps Error")
+                }
+            }
+        }
+        return null
+    }
+
+    private fun tryHandleEmergencySos(lower: String): JarvisActionOutput? {
+        if (!Regex("\\b(emergency|sos|police\\s+number|ambulance\\s+number|fire\\s+brigade|help\\s+me\\s+sos)\\b").containsMatchIn(lower)) {
+            return null
+        }
+        val dialUri = when {
+            lower.contains("ambulance") -> "tel:108"
+            lower.contains("police") -> "tel:100"
+            lower.contains("fire") -> "tel:101"
+            else -> "tel:112"
+        }
+        // Always open dialer (ACTION_DIAL) for safety — never blind auto-call emergency numbers
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse(dialUri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+        return JarvisActionOutput(
+            spokenText = profileManager.formatReply(
+                "Emergency dialer khol diya hai. India emergency numbers: 112 National Emergency, 100 Police, 108 Ambulance, 101 Fire. Agar family ko message bhejna ho to 'WhatsApp Mom I need help' bolein."
+            ),
+            statusBadge = "Emergency SOS",
+            success = true,
+            quickReplies = listOf("WhatsApp Mom I need urgent help", "Call Papa", "Torch on karo")
+        )
+    }
+
+    private fun tryHandleClipboardOrShare(cleaned: String, lower: String): JarvisActionOutput? {
+        val copyMatch = Regex("^(?:copy\\s+karo|copy\\s+this|copy\\s+text|clipboard\\s+me\\s+copy\\s+karo)\\s*[:,-]?\\s*(.+)$", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.trim()
+        if (!copyMatch.isNullOrBlank()) {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("Jarvis Copy", copyMatch))
+            return ok("\"$copyMatch\" clipboard me copy kar diya hai.", "Copied")
+        }
+
+        val shareMatch = Regex("^(?:share\\s+karo|share\\s+this|share\\s+text)\\s*[:,-]?\\s*(.+)$", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.trim()
+        if (!shareMatch.isNullOrBlank()) {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, shareMatch)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val chooser = Intent.createChooser(sendIntent, "Share via Jarvis").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(chooser) }
+            return ok("\"$shareMatch\" share karne ke liye options khol diye hain.", "Share Sheet")
+        }
+        return null
+    }
+
+    private fun tryHandleWebOrAppSearch(cleaned: String, lower: String): JarvisActionOutput? {
+        // 1. Amazon Search ("Amazon par power bank dhundo" / "Search shoes on Amazon")
+        val amazonQ = Regex("(?:amazon\\s+(?:par|pe|me)\\s+(.+?)\\s+(?:search|dhundo|dikhao|find|kharido)|search\\s+(.+?)\\s+on\\s+amazon)", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.let { it.groupValues[1].ifBlank { it.groupValues[2] } }?.trim()
+        if (!amazonQ.isNullOrBlank()) {
+            val url = "https://www.amazon.in/s?k=${URLEncoder.encode(amazonQ, "UTF-8")}"
+            openUrlSafe(url)
+            return ok("Amazon par \"$amazonQ\" search kar raha hoon.", "Amazon Search")
+        }
+
+        // 2. Flipkart Search ("Flipkart par shoes search karo" / "Search mobile on Flipkart")
+        val flipkartQ = Regex("(?:flipkart\\s+(?:par|pe|me)\\s+(.+?)\\s+(?:search|dhundo|dikhao|find|kharido)|search\\s+(.+?)\\s+on\\s+flipkart)", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.let { it.groupValues[1].ifBlank { it.groupValues[2] } }?.trim()
+        if (!flipkartQ.isNullOrBlank()) {
+            val url = "https://www.flipkart.com/search?q=${URLEncoder.encode(flipkartQ, "UTF-8")}"
+            openUrlSafe(url)
+            return ok("Flipkart par \"$flipkartQ\" search kar raha hoon.", "Flipkart Search")
+        }
+
+        // 3. Play Store App Search ("Play Store par Telegram search karo" / "Download Spotify")
+        val playQ = Regex("(?:play\\s*store\\s+(?:par|pe|me)\\s+(.+?)\\s+(?:search|dhundo|dikhao|find|install|download)|(?:install|download)\\s+(.+?)\\s+(?:app|from\\s+play\\s*store))", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.let { it.groupValues[1].ifBlank { it.groupValues[2] } }?.trim()
+        if (!playQ.isNullOrBlank()) {
+            val marketUri = Uri.parse("market://search?q=${Uri.encode(playQ)}&c=apps")
+            val opened = runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, marketUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            }.getOrDefault(false)
+            if (!opened) {
+                openUrlSafe("https://play.google.com/store/search?q=${URLEncoder.encode(playQ, "UTF-8")}&c=apps")
+            }
+            return ok("Play Store par \"$playQ\" khol raha hoon.", "Play Store")
+        }
+
+        // 4. YouTube Explicit Search ("YouTube par Python tutorial search karo" / "Search funny cats on YouTube")
+        val ytSearchQ = Regex("(?:(?:youtube|yt)\\s+(?:par|pe|me)\\s+(.+?)\\s+(?:search|dhundo|dikhao|find)|search\\s+(.+?)\\s+on\\s+(?:youtube|yt))", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.let { it.groupValues[1].ifBlank { it.groupValues[2] } }?.trim()
+        if (!ytSearchQ.isNullOrBlank()) {
+            val url = "https://www.youtube.com/results?search_query=${URLEncoder.encode(ytSearchQ, "UTF-8")}"
+            openUrlSafe(url, preferredPkg = "com.google.android.youtube")
+            return ok("YouTube par \"$ytSearchQ\" search kar raha hoon.", "YouTube Search")
+        }
+
+        // 5. Google Explicit Browser Search ("Google par biryani recipe search karo" / "Google search ...")
+        val googleQ = Regex("(?:google\\s+(?:par|pe|me)\\s+(.+?)\\s+(?:search|dhundo|dikhao|kholo|find)|(?:google\\s+search|search\\s+google\\s+for|search\\s+on\\s+google)\\s+(.+))", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.let { it.groupValues[1].ifBlank { it.groupValues[2] } }?.trim()
+        if (!googleQ.isNullOrBlank()) {
+            val url = "https://www.google.com/search?q=${URLEncoder.encode(googleQ, "UTF-8")}"
+            openUrlSafe(url)
+            return ok("Google par \"$googleQ\" khol raha hoon.", "Google Search")
+        }
+
+        return null
+    }
+
+    private fun openUrlSafe(url: String, preferredPkg: String? = null) {
+        val uri = Uri.parse(url)
+        if (preferredPkg != null) {
+            val pkgLaunched = runCatching {
+                context.startActivity(
+                    Intent(Intent.ACTION_VIEW, uri).apply {
+                        setPackage(preferredPkg)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+                true
+            }.getOrDefault(false)
+            if (pkgLaunched) return
+        }
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
+
+    private fun tryHandleContactNumberLookup(cleaned: String, lower: String): JarvisActionOutput? {
+        if (!Regex("\\b(number|phone\\s+number|contact\\s+number)\\b").containsMatchIn(lower)) return null
+        if (lower.contains("random") || lower.contains("lucky") || lower.contains("last number")) return null
+        val nameHi = Regex("^(.+?)\\s+ka\\s+(?:phone\\s+|mobile\\s+|contact\\s+)?number", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.trim()
+        val nameEn = Regex("(?:phone\\s+number\\s+(?:of|for)\\s+|what\\s+is\\s+)(.+?)(?:'s\\s+(?:phone\\s+)?number)?$", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.trim()
+        val target = (nameHi ?: nameEn)
+            ?.replace(Regex("\\b(batao|show|tell\\s+me|kya\\s+hai|please)\\b", RegexOption.IGNORE_CASE), "")
+            ?.trim()
+        if (target.isNullOrBlank()) return null
+
+        val contact = findContactByName(target)
+            ?: return fail("$target ka number contacts me nahi mila.", "Contact Not Found")
+        return ok("${contact.first} ka phone number hai ${contact.second}.", contact.first)
+    }
+
+    private fun tryHandleRedialOrCallback(lower: String): JarvisActionOutput? {
+        val wantsMissed = Regex("\\b(missed\\s+call\\s+(?:par|pe|ko)?\\s*(?:wapas|back|call)|call\\s+back\\s+missed)\\b").containsMatchIn(lower)
+        val wantsRedial = Regex("\\b(redial|last\\s+call|last\\s+number\\s+(?:par|pe|ko)?\\s*call|dobara\\s+call\\s+lagao|call\\s+back)\\b").containsMatchIn(lower)
+        if (!wantsMissed && !wantsRedial) return null
+
+        val hasLog = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED
+        if (!hasLog) {
+            return fail("Redial ke liye Setup tab me Call Log permission allow karein.", "Need Call Log")
+        }
+
+        val typeFilter = if (wantsMissed) "${CallLog.Calls.TYPE} = ${CallLog.Calls.MISSED_TYPE}" else null
+        var lastNumber: String? = null
+        var lastName: String? = null
+        runCatching {
+            context.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME),
+                typeFilter,
+                null,
+                "${CallLog.Calls.DATE} DESC"
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    lastNumber = cursor.getString(0)?.trim()
+                    lastName = cursor.getString(1)?.trim()
+                }
+            }
+        }
+        val num = lastNumber
+        if (num.isNullOrBlank()) {
+            return fail(if (wantsMissed) "Koi recent missed call nahi mila." else "Call log me koi pichla number nahi mila.", "No Recent Call")
+        }
+        val label = lastName?.ifBlank { num } ?: num
+        val cfg = profileManager.load()
+        return placeCallOnSim(label, num, simSlotIndex = 0, simLabel = cfg.sim1Name, useSpeakerphone = lower.contains("speaker"))
+    }
+
+    private fun tryHandleEmailCompose(cleaned: String, lower: String): JarvisActionOutput? {
+        val wantsCompose = Regex("\\b(email\\s+bhejo|send\\s+(?:an?\\s+)?email|mail\\s+bhejo|gmail\\s+compose|compose\\s+(?:an?\\s+)?email)\\b")
+            .containsMatchIn(lower)
+        if (!wantsCompose) return null
+
+        val recipientRaw = Regex("(?:email\\s+bhejo|mail\\s+bhejo|send\\s+(?:an?\\s+)?email\\s+to)\\s+(\\S+)", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.trim()
+        val subject = Regex("subject\\s+(.+?)(?:\\s+body\\b|$)", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val body = Regex("body\\s+(.+)$", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+
+        val emailAddress = if (!recipientRaw.isNullOrBlank()) {
+            if (recipientRaw.contains("@")) recipientRaw else findEmailByContactName(recipientRaw)
+        } else {
+            null
+        }
+
+        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${emailAddress.orEmpty()}")).apply {
+            if (subject.isNotBlank()) putExtra(Intent.EXTRA_SUBJECT, subject)
+            if (body.isNotBlank()) putExtra(Intent.EXTRA_TEXT, body)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            val toLabel = emailAddress ?: recipientRaw ?: "Gmail"
+            ok("$toLabel ke liye email compose screen khol di hai.", "Email Compose")
+        }.getOrElse {
+            fail("Email app open nahi ho paya.", "Email Error")
+        }
+    }
+
+    private fun findEmailByContactName(query: String): String? {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return null
+        }
+        val target = query.trim().lowercase(Locale.ROOT)
+        var found: String? = null
+        runCatching {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Email.CONTENT_URI,
+                arrayOf(ContactsContract.CommonDataKinds.Email.DISPLAY_NAME, ContactsContract.CommonDataKinds.Email.ADDRESS),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(0)?.lowercase(Locale.ROOT).orEmpty()
+                    val addr = cursor.getString(1)?.trim().orEmpty()
+                    if (addr.isNotBlank() && (name == target || name.contains(target))) {
+                        found = addr
+                        break
+                    }
+                }
+            }
+        }
+        return found
+    }
+
+    private fun tryHandleShowClockPanels(lower: String): JarvisActionOutput? {
+        if (Regex("\\b(show\\s+alarms?|alarms?\\s+dikhao|all\\s+alarms?|mera\\s+alarm)\\b").containsMatchIn(lower)) {
+            runCatching {
+                context.startActivity(Intent(AlarmClock.ACTION_SHOW_ALARMS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            return ok("Aapke saare alarms khol diye hain.", "All Alarms")
+        }
+        if (Regex("\\b(show\\s+timers?|timers?\\s+dikhao|stopwatch)\\b").containsMatchIn(lower)) {
+            val action = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) AlarmClock.ACTION_SHOW_TIMERS else AlarmClock.ACTION_SHOW_ALARMS
+            runCatching {
+                context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            return ok("Clock timers aur stopwatch khol diya hai.", "Clock Timers")
+        }
+        return null
     }
 
     private fun isCameraLaunchIntent(lower: String): Boolean {

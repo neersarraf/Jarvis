@@ -95,6 +95,11 @@ import {
   type SmartRoutine,
 } from './engine/assistantPowerSuite';
 import {
+  normalizeHinglishCommand,
+  splitCompoundCommands,
+  tryHandleNaturalVoiceTool,
+} from './engine/naturalVoiceTools';
+import {
   converseWithJarvis,
   searchLiveWithJarvis,
   synthesizeRealisticSpeech,
@@ -1292,6 +1297,15 @@ export default function App() {
             Boolean(tryExecuteHardwareCommand(utterance, hardware)) ||
             Boolean(parseProductivityCommand(utterance, notes, calendarEvents)) ||
             Boolean(parseNavigationCommand(utterance)) ||
+            Boolean(
+              tryHandleNaturalVoiceTool(utterance, {
+                assistantName: voiceProfile.assistantName,
+                lastSpokenReply: activeOverlay?.spokenResponse || '',
+                hardware,
+                contacts,
+                notes,
+              })
+            ) ||
             isLiveWebOrWeatherQuery(utterance) ||
             parseVoiceCommand(utterance).type !== 'Unknown';
 
@@ -1348,10 +1362,9 @@ export default function App() {
         return;
       }
 
-      const effectiveUtterance = wakeCheck.hasWakeWord ? wakeCheck.remainder : utterance;
-      const effectiveQuickParse = wakeCheck.hasWakeWord
-        ? parseVoiceCommand(effectiveUtterance)
-        : localQuickParse;
+      const rawRemainder = wakeCheck.hasWakeWord ? wakeCheck.remainder : utterance;
+      const effectiveUtterance = normalizeHinglishCommand(rawRemainder) || rawRemainder;
+      const effectiveQuickParse = parseVoiceCommand(effectiveUtterance);
 
       // 3. Check user-defined custom Hinglish/English voice trigger rules before standard routing
       const customMatch = matchCustomVoiceRule(effectiveUtterance, customRules);
@@ -1609,6 +1622,45 @@ export default function App() {
         return;
       }
 
+      // 8B.5 Compound Chained Commands ("Torch on karo aur brightness full karo")
+      const chainedParts = splitCompoundCommands(effectiveUtterance);
+      if (chainedParts.length > 1) {
+        let chainedHardware = hardware;
+        const replies: string[] = [];
+        const details: string[] = [];
+        for (const part of chainedParts) {
+          const hwPart = tryExecuteHardwareCommand(part, chainedHardware);
+          if (hwPart) {
+            chainedHardware = hwPart.nextState;
+            replies.push(hwPart.spokenReply);
+            details.push(hwPart.detail);
+            continue;
+          }
+          const toolPart = tryHandleNaturalVoiceTool(part, {
+            assistantName: voiceProfile.assistantName,
+            lastSpokenReply: activeOverlay?.spokenResponse || '',
+            hardware: chainedHardware,
+            contacts,
+            notes,
+          });
+          if (toolPart) {
+            if (toolPart.nextHardware) chainedHardware = toolPart.nextHardware;
+            replies.push(toolPart.spokenReply);
+            details.push(toolPart.detail);
+          }
+        }
+        if (replies.length > 0) {
+          setHardware(chainedHardware);
+          recordJarvisTurn({
+            statusLabel: `Chained (${replies.length} actions)`,
+            spokenReply: replies.join(' '),
+            stage: 'CompoundCommandEngine',
+            detail: details.join(' | '),
+          });
+          return;
+        }
+      }
+
       // 8C. Offline Device & Hardware Controls (Torch, Wi-Fi, Bluetooth, Brightness, Volume, DND, Battery)
       const hwOutcome = tryExecuteHardwareCommand(effectiveUtterance, hardware);
       if (hwOutcome) {
@@ -1722,6 +1774,52 @@ export default function App() {
           spokenReply: navReq.spokenReply,
           stage: 'GoogleMapsNavigationIntent',
           detail: `Launched google.navigation:q=${encodeURIComponent(navReq.destination)}`,
+        });
+        return;
+      }
+
+      // 8E.5 Natural Hinglish Tools (24+ features: Math, Unit Converter, Phone Health, Selfie, Voice Memo,
+      // Amazon/Flipkart/PlayStore/YouTube/Google Search, Nearby Maps, Contact Lookup, Redial, Email,
+      // Alarms/Timers, Clipboard/Share, SOS, Coin/Dice/Jokes/Motivation, Repeat & Help)
+      const toolOutcome = tryHandleNaturalVoiceTool(effectiveUtterance, {
+        assistantName: voiceProfile.assistantName,
+        lastSpokenReply: activeOverlay?.spokenResponse || '',
+        hardware,
+        contacts,
+        notes,
+      });
+      if (toolOutcome) {
+        if (toolOutcome.nextHardware) {
+          setHardware(toolOutcome.nextHardware);
+        }
+        if (toolOutcome.clearNotesCategory) {
+          const cat = toolOutcome.clearNotesCategory;
+          setNotes((prev) => (cat === 'all' ? [] : prev.filter((n) => n.category !== cat)));
+        }
+        if (toolOutcome.deleteLatestNoteCategory) {
+          const cat = toolOutcome.deleteLatestNoteCategory;
+          setNotes((prev) => {
+            const idx = prev.findIndex((n) => cat === 'all' || n.category === cat);
+            if (idx === -1) return prev;
+            return [...prev.slice(0, idx), ...prev.slice(idx + 1)];
+          });
+        }
+        if (toolOutcome.clipboardText && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(toolOutcome.clipboardText).catch(() => {});
+        }
+        if (toolOutcome.navigationDestination) {
+          setScreenState({
+            view: 'navigation',
+            destination: toolOutcome.navigationDestination,
+            mapsUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(toolOutcome.navigationDestination)}`,
+          });
+        }
+        recordJarvisTurn({
+          statusLabel: toolOutcome.statusLabel,
+          spokenReply: toolOutcome.spokenReply,
+          stage: toolOutcome.stage,
+          detail: toolOutcome.detail,
+          quickReplies: toolOutcome.quickReplies,
         });
         return;
       }

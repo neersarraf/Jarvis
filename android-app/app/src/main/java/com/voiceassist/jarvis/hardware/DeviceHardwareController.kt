@@ -80,25 +80,168 @@ class DeviceHardwareController(private val context: Context) {
             return openBluetoothSettings()
         }
 
-        // 7. Volume Percentage
+        // 7. Mute / Unmute & Volume Percentage (Media / Ring / Alarm)
+        if (Regex("\\b(unmute|sound\\s+wapas|awaaz\\s+kholo)\\b").containsMatchIn(lower)) {
+            return setMuteState(mute = false)
+        }
+        if (Regex("\\b(mute|awaaz\\s+band|sound\\s+band|chup\\s+karo)\\b").containsMatchIn(lower) &&
+            !lower.contains("video") && !lower.contains("recording") && !lower.contains("torch")
+        ) {
+            return setMuteState(mute = true)
+        }
+        if (Regex("\\b(ringtone|ring)\\s+volume\\b").containsMatchIn(lower)) {
+            val pct = Regex("\\b(\\d{1,3})\\s*%?").find(lower)?.groupValues?.get(1)?.toIntOrNull()
+                ?.coerceIn(0, 100) ?: if (Regex("\\b(full|max|high|zyada)\\b").containsMatchIn(lower)) 100 else 50
+            return setStreamVolumePercent(AudioManager.STREAM_RING, pct, "Ringtone")
+        }
         if (lower.contains("volume") && Regex("\\b(\\d{1,3})\\s*%?").containsMatchIn(lower)) {
             val pct = Regex("\\b(\\d{1,3})\\s*%?").find(lower)?.groupValues?.get(1)?.toIntOrNull()
                 ?.coerceIn(0, 100) ?: 60
             return setMediaVolumePercent(pct)
         }
+        if (lower.contains("volume") && Regex("\\b(full|max|100)\\b").containsMatchIn(lower)) {
+            return setMediaVolumePercent(100)
+        }
 
-        // 8. Battery & Earbuds Status
+        // 8. Auto-Rotation Toggle
+        if (Regex("\\b(auto\\s*rotat|screen\\s+rotat|rotation)\\b").containsMatchIn(lower)) {
+            val target = when {
+                wantsOff -> false
+                wantsOn -> true
+                else -> true
+            }
+            return setAutoRotate(target)
+        }
+
+        // 9. Quick System Settings Deep-Links (Hotspot, Airplane, Location/GPS, Mobile Data, Battery, Storage, Display, Sound)
+        if (Regex("\\b(hotspot|tether|internet\\s+share)\\b").containsMatchIn(lower)) {
+            return openSystemSettingsPanel(Settings.ACTION_WIRELESS_SETTINGS, "Hotspot & Wireless settings khol di hain.", "Hotspot Settings")
+        }
+        if (Regex("\\b(airplane|flight)\\s*mode\\b").containsMatchIn(lower)) {
+            return openSystemSettingsPanel(Settings.ACTION_AIRPLANE_MODE_SETTINGS, "Airplane Mode settings khol di hain.", "Airplane Mode")
+        }
+        if (Regex("\\b(location|gps)\\b").containsMatchIn(lower) &&
+            !lower.contains("share") && !lower.contains("rasta") && !lower.contains("navigate")
+        ) {
+            return openSystemSettingsPanel(Settings.ACTION_LOCATION_SOURCE_SETTINGS, "Location aur GPS settings khol di hain.", "Location Settings")
+        }
+        if (Regex("\\b(mobile\\s+data|data\\s+setting|cellular|sim\\s+setting)\\b").containsMatchIn(lower)) {
+            return openSystemSettingsPanel(Settings.ACTION_DATA_ROAMING_SETTINGS, "Mobile Data aur SIM settings khol di hain.", "Mobile Data")
+        }
+        if (Regex("\\b(battery\\s+saver|power\\s+saver|battery\\s+setting)\\b").containsMatchIn(lower)) {
+            return openSystemSettingsPanel(Settings.ACTION_BATTERY_SAVER_SETTINGS, "Battery Saver settings khol di hain.", "Battery Saver")
+        }
+        if (Regex("\\b(display\\s+setting|screen\\s+timeout|dark\\s+mode)\\b").containsMatchIn(lower)) {
+            return openSystemSettingsPanel(Settings.ACTION_DISPLAY_SETTINGS, "Display aur Dark Mode settings khol di hain.", "Display Settings")
+        }
+        if (Regex("\\b(sound\\s+setting|ringtone\\s+setting)\\b").containsMatchIn(lower)) {
+            return openSystemSettingsPanel(Settings.ACTION_SOUND_SETTINGS, "Sound aur Ringtone settings khol di hain.", "Sound Settings")
+        }
+
+        // 10. Phone Health, Free Storage & RAM Diagnostics
+        if (Regex("\\b(storage|memory|ram|phone\\s+health|system\\s+status|kitna\\s+space|kitni\\s+memory)\\b").containsMatchIn(lower)) {
+            return readPhoneHealthSummary()
+        }
+
+        // 11. Battery & Earbuds Status
         if (Regex("\\b(battery|charge\\s+kitna|charging|device\\s+status|earbuds?)\\b").containsMatchIn(lower)) {
-            val pct = readBatteryPercent()
+            val (pct, charging) = readBatteryInfo()
             val earbuds = isBluetoothAudioConnected()
+            val chargeText = if (charging) "aur phone charge ho raha hai" else ""
             val btMsg = if (earbuds) "Bluetooth earbuds connected hain." else "Bluetooth audio disconnected hai."
             return HardwareActionResult(
-                spokenText = "Phone ki battery $pct percent hai. $btMsg",
+                spokenText = "Phone ki battery $pct percent hai $chargeText. $btMsg".replace("  ", " ").trim(),
                 statusBadge = "Battery $pct%"
             )
         }
 
         return null
+    }
+
+    fun setMuteState(mute: Boolean): HardwareActionResult {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val direction = if (mute) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE
+        audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+        return HardwareActionResult(
+            spokenText = if (mute) "Media sound mute kar diya hai." else "Media sound unmute kar diya hai.",
+            statusBadge = if (mute) "Muted" else "Unmuted"
+        )
+    }
+
+    fun setStreamVolumePercent(streamType: Int, percent: Int, label: String): HardwareActionResult {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val maxVol = audio.getStreamMaxVolume(streamType)
+        val target = ((percent.coerceIn(0, 100) / 100f) * maxVol).toInt().coerceIn(0, maxVol)
+        return runCatching {
+            audio.setStreamVolume(streamType, target, AudioManager.FLAG_SHOW_UI)
+            HardwareActionResult("$label volume $percent percent set kar diya hai.", "$label $percent%")
+        }.getOrElse {
+            HardwareActionResult("$label volume badalne ke liye DND access chahiye.", "Volume Restricted", false)
+        }
+    }
+
+    fun setAutoRotate(enable: Boolean): HardwareActionResult {
+        if (!Settings.System.canWrite(context)) {
+            openSystemSettingsPanel(Settings.ACTION_DISPLAY_SETTINGS, "", "")
+            return HardwareActionResult(
+                spokenText = "Auto-rotate toggle karne ke liye Display settings khol di hain.",
+                statusBadge = "Display Settings",
+                success = true
+            )
+        }
+        return runCatching {
+            Settings.System.putInt(
+                context.contentResolver,
+                Settings.System.ACCELEROMETER_ROTATION,
+                if (enable) 1 else 0
+            )
+            HardwareActionResult(
+                spokenText = if (enable) "Screen auto-rotate on kar diya hai." else "Screen auto-rotate off kar diya hai.",
+                statusBadge = if (enable) "Auto-Rotate ON" else "Auto-Rotate OFF"
+            )
+        }.getOrElse {
+            HardwareActionResult("Auto-rotate update karne me problem aayi.", "Rotate Error", false)
+        }
+    }
+
+    fun openSystemSettingsPanel(action: String, spoken: String, badge: String): HardwareActionResult {
+        runCatching {
+            context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.onFailure {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+        return HardwareActionResult(spoken, badge)
+    }
+
+    fun readPhoneHealthSummary(): HardwareActionResult {
+        val (batteryPct, charging) = readBatteryInfo()
+        val stat = android.os.StatFs(android.os.Environment.getDataDirectory().path)
+        val freeGb = stat.availableBytes / (1024.0 * 1024.0 * 1024.0)
+        val totalGb = stat.totalBytes / (1024.0 * 1024.0 * 1024.0)
+
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        val memInfo = android.app.ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        val freeRamGb = memInfo.availMem / (1024.0 * 1024.0 * 1024.0)
+        val totalRamGb = memInfo.totalMem / (1024.0 * 1024.0 * 1024.0)
+
+        val chargeStr = if (charging) "charging par hai" else "charging par nahi hai"
+        val summary = String.format(
+            Locale.US,
+            "Battery %d percent hai aur %s. Phone storage %.1f GB khali hai (total %.0f GB me se), aur RAM %.1f GB free hai (total %.1f GB me se).",
+            batteryPct,
+            chargeStr,
+            freeGb,
+            totalGb,
+            freeRamGb,
+            totalRamGb
+        )
+        return HardwareActionResult(
+            spokenText = summary,
+            statusBadge = String.format(Locale.US, "Free %.1fGB · Bat %d%%", freeGb, batteryPct)
+        )
     }
 
     fun setFlashlight(enable: Boolean): HardwareActionResult {
@@ -244,12 +387,18 @@ class DeviceHardwareController(private val context: Context) {
         return HardwareActionResult("Bluetooth settings khol di hain.", "Bluetooth")
     }
 
-    fun readBatteryPercent(): Int {
+    fun readBatteryInfo(): Pair<Int, Boolean> {
         val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-        return if (level >= 0 && scale > 0) (level * 100) / scale else 100
+        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+        val pct = if (level >= 0 && scale > 0) (level * 100) / scale else 100
+        return pct to charging
     }
+
+    fun readBatteryPercent(): Int = readBatteryInfo().first
 
     fun isBluetoothAudioConnected(): Boolean {
         return runCatching {
