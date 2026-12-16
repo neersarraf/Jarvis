@@ -92,24 +92,35 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk ../app-built.apk
 
       - name: Generate SHA-256 & version.json manifest
+        env:
+          VERSION_CODE: \${{ steps.ver.outputs.code }}
+          VERSION_NAME: \${{ steps.ver.outputs.name }}
+          TAG_NAME: \${{ steps.ver.outputs.tag }}
+          GITHUB_REPO: \${{ github.repository }}
         run: |
-          APK_NAME="jarvis-voice-assistant-\${{ steps.ver.outputs.tag }}.apk"
+          APK_NAME="jarvis-voice-assistant-\${TAG_NAME}.apk"
           mv app-built.apk "$APK_NAME"
           SHA256=$(sha256sum "$APK_NAME" | awk '{print $1}')
-          COMMIT_MSG=$(git log -1 --pretty=%s | tr '\\\\"' " '" | tr '\\n\\r' '  ')
-          cat <<EOF > version.json
-          {
-            "versionCode": \${{ steps.ver.outputs.code }},
-            "versionName": "\${{ steps.ver.outputs.name }}",
-            "tagName": "\${{ steps.ver.outputs.tag }}",
-            "apkFileName": "$APK_NAME",
-            "apkUrl": "https://github.com/\${{ github.repository }}/releases/latest/download/$APK_NAME",
-            "sha256": "$SHA256",
-            "changelog": "$COMMIT_MSG",
-            "releaseNotes": "$COMMIT_MSG",
-            "mandatory": false
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          export APK_NAME SHA256 COMMIT_MSG PUBLISHED_AT
+          python3 - <<'PY'
+          import json, os
+          manifest = {
+              "versionCode": int(os.environ["VERSION_CODE"]),
+              "versionName": os.environ["VERSION_NAME"],
+              "tagName": os.environ["TAG_NAME"],
+              "apkFileName": os.environ["APK_NAME"],
+              "apkUrl": f"https://github.com/{os.environ['GITHUB_REPO']}/releases/download/{os.environ['TAG_NAME']}/{os.environ['APK_NAME']}",
+              "sha256": os.environ["SHA256"],
+              "changelog": os.environ["COMMIT_MSG"],
+              "releaseNotes": os.environ["COMMIT_MSG"],
+              "publishedAt": os.environ["PUBLISHED_AT"],
+              "mandatory": False,
           }
-          EOF
+          with open("version.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+          PY
           echo "apk_name=$APK_NAME" >> "$GITHUB_ENV"
 
       - name: Publish GitHub Release (APK + version.json)
@@ -117,6 +128,10 @@ jobs:
         with:
           tag_name: \${{ steps.ver.outputs.tag }}
           name: "Jarvis Voice Assistant \${{ steps.ver.outputs.tag }}"
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
           body: |
             Automated build from commit \`\${{ github.sha }}\`.
             Installed apps automatically check \`version.json\` and prompt the user to install this update in-app.

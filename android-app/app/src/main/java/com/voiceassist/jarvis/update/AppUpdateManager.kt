@@ -53,24 +53,52 @@ class AppUpdateManager(private val context: Context) {
         val repo = githubRepo()
         if (repo.isBlank() || repo.contains("your-github-username")) {
             return@withContext UpdateCheckResult.Error(
-                "GitHub repo not configured yet. Push to GitHub Actions to embed your repo automatically."
+                "GitHub repo set nahi hai. GitHub Actions se build hua APK install karein taaki auto-update link ho sake."
             )
         }
 
-        val urlString = manifestUrl()
+        // 1. Primary: fetch latest version.json with cache-busting so CDN/device never serves stale JSON
+        val primaryResult = fetchManifestFromUrl("${manifestUrl()}?t=${System.currentTimeMillis()}")
+        if (primaryResult != null) {
+            return@withContext evaluateManifest(primaryResult)
+        }
+
+        // 2. Fallback: query GitHub Releases REST API directly in case /releases/latest redirect or version.json lagged
+        val apiResult = fetchManifestFromGitHubApi(repo)
+        if (apiResult != null) {
+            return@withContext evaluateManifest(apiResult)
+        }
+
+        UpdateCheckResult.Error(
+            "GitHub Release nahi mila (404/network). Check karein: (1) GitHub repo Public ho, (2) GitHub Actions tab me APK build green ho."
+        )
+    }
+
+    private fun evaluateManifest(manifest: ReleaseManifest): UpdateCheckResult {
+        if (!manifest.apkUrl.startsWith("https://")) {
+            return UpdateCheckResult.Error("Blocked insecure APK URL (HTTPS required).")
+        }
+        return if (manifest.versionCode > BuildConfig.VERSION_CODE) {
+            UpdateCheckResult.UpdateAvailable(manifest)
+        } else {
+            UpdateCheckResult.UpToDate(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
+        }
+    }
+
+    private fun fetchManifestFromUrl(urlString: String): ReleaseManifest? {
         val connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
+            useCaches = false
             instanceFollowRedirects = true
             connectTimeout = 15_000
             readTimeout = 15_000
             setRequestProperty("Accept", "application/json")
+            setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
+            setRequestProperty("Pragma", "no-cache")
+            setRequestProperty("User-Agent", "JarvisAndroidUpdater/${BuildConfig.VERSION_NAME}")
         }
-
-        try {
-            val code = connection.responseCode
-            if (code !in 200..299) {
-                return@withContext UpdateCheckResult.Error("GitHub Releases returned HTTP $code")
-            }
+        return try {
+            if (connection.responseCode !in 200..299) return null
             val rawJson = connection.inputStream.bufferedReader().use { it.readText() }
             val json = JSONObject(rawJson)
             val remoteCode = json.getInt("versionCode")
@@ -81,27 +109,69 @@ class AppUpdateManager(private val context: Context) {
                 json.optString("releaseNotes", "New build available from GitHub.")
             }
             val publishedAt = json.optString("publishedAt", "")
+            ReleaseManifest(
+                versionCode = remoteCode,
+                versionName = remoteName,
+                apkUrl = apkUrl,
+                sha256 = sha256,
+                releaseNotes = notes,
+                publishedAt = publishedAt
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            connection.disconnect()
+        }
+    }
 
-            if (!apkUrl.startsWith("https://")) {
-                return@withContext UpdateCheckResult.Error("Blocked insecure APK URL (HTTPS required).")
+    private fun fetchManifestFromGitHubApi(repo: String): ReleaseManifest? {
+        val apiUrl = "https://api.github.com/repos/$repo/releases/latest"
+        val connection = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            useCaches = false
+            instanceFollowRedirects = true
+            connectTimeout = 15_000
+            readTimeout = 15_000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("Cache-Control", "no-cache")
+            setRequestProperty("User-Agent", "JarvisAndroidUpdater/${BuildConfig.VERSION_NAME}")
+        }
+        return try {
+            if (connection.responseCode !in 200..299) return null
+            val raw = connection.inputStream.bufferedReader().use { it.readText() }
+            val release = JSONObject(raw)
+            val assets = release.optJSONArray("assets") ?: return null
+
+            var versionJsonUrl: String? = null
+            var apkDownloadUrl: String? = null
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                val name = asset.optString("name")
+                val dl = asset.optString("browser_download_url").trim()
+                if (name == "version.json" && dl.startsWith("https://")) {
+                    versionJsonUrl = dl
+                } else if (name.endsWith(".apk") && dl.startsWith("https://")) {
+                    apkDownloadUrl = dl
+                }
             }
 
-            if (remoteCode > BuildConfig.VERSION_CODE) {
-                UpdateCheckResult.UpdateAvailable(
-                    ReleaseManifest(
-                        versionCode = remoteCode,
-                        versionName = remoteName,
-                        apkUrl = apkUrl,
-                        sha256 = sha256,
-                        releaseNotes = notes,
-                        publishedAt = publishedAt
-                    )
-                )
-            } else {
-                UpdateCheckResult.UpToDate(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
+            if (versionJsonUrl != null) {
+                fetchManifestFromUrl("$versionJsonUrl?t=${System.currentTimeMillis()}")?.let { return it }
             }
-        } catch (ex: Exception) {
-            UpdateCheckResult.Error(ex.localizedMessage ?: "Failed to check GitHub Releases")
+
+            if (apkDownloadUrl == null) return null
+            val tag = release.optString("tag_name", "").removePrefix("v").trim()
+            val runNum = tag.substringAfterLast('.').toIntOrNull() ?: return null
+            ReleaseManifest(
+                versionCode = 100 + runNum,
+                versionName = tag.ifBlank { "1.0.$runNum" },
+                apkUrl = apkDownloadUrl,
+                sha256 = "",
+                releaseNotes = release.optString("name", "Latest GitHub Release $tag"),
+                publishedAt = release.optString("published_at", "")
+            )
+        } catch (_: Exception) {
+            null
         } finally {
             connection.disconnect()
         }

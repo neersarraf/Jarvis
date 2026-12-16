@@ -149,6 +149,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var downloadProgress: ProgressBar
     private lateinit var installNowButton: Button
     private var latestAvailableManifest: ReleaseManifest? = null
+    private var lastUpdateCheckMs: Long = 0L
 
     private val speechActivityFallback =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -212,6 +213,9 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         // Pause background recognizer while foreground UI is open so they never fight over the mic
         JarvisWakeForegroundService.pauseForForegroundUi(this)
         refreshAllDynamicStatuses()
+        if (System.currentTimeMillis() - lastUpdateCheckMs >= 60_000L) {
+            checkUpdates(autoShowDialog = true)
+        }
         if (wakeWordModeEnabled && !isListening) {
             startWakeWordStandby()
         }
@@ -1707,6 +1711,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     // ==================== AUTO-UPDATE ====================
     private fun checkUpdates(autoShowDialog: Boolean) {
+        lastUpdateCheckMs = System.currentTimeMillis()
         updateStatusText.text = "Checking GitHub Releases..."
         uiScope.launch {
             when (val result = updateManager.checkForUpdate()) {
