@@ -63,7 +63,9 @@ jobs:
             -PversionCode=${{ steps.ver.outputs.code }} \
             -PversionName=${{ steps.ver.outputs.name }} \
             -PgithubRepo=${{ github.repository }} \
-            --no-daemon
+            --no-daemon \
+            --console=plain \
+            --stacktrace
           cp app/build/outputs/apk/release/app-release.apk ../app-built.apk
 
       - name: Generate SHA-256 & version.json manifest

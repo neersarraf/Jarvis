@@ -197,9 +197,10 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun handleIncomingWakeIntent(launchIntent: Intent?) {
-        val wakeUtterance = launchIntent?.getStringExtra(JarvisWakeForegroundService.EXTRA_WAKE_UTTERANCE)
+        val intent = launchIntent ?: return
+        val wakeUtterance = intent.getStringExtra(JarvisWakeForegroundService.EXTRA_WAKE_UTTERANCE)
         if (!wakeUtterance.isNullOrBlank()) {
-            launchIntent.removeExtra(JarvisWakeForegroundService.EXTRA_WAKE_UTTERANCE)
+            intent.removeExtra(JarvisWakeForegroundService.EXTRA_WAKE_UTTERANCE)
             mainHandler.postDelayed({
                 if (!isFinishing && !isDestroyed) {
                     executeCommand(wakeUtterance)

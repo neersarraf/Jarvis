@@ -1143,7 +1143,7 @@ class JarvisCommandEngine(
         val genericWords = setOf("", "music", "the music", "song", "songs", "a song", "gana", "gaana", "gaane", "koi", "koi gana", "koi gaana", "koi song", "offline", "local")
         val directQuery = if (rawCandidate.lowercase(Locale.ROOT) in genericWords) null else rawCandidate
 
-        if (!directQuery.isNullOrBlank() && detectHindiMoodQuery(directQuery) == null) {
+        if (directQuery != null && directQuery.isNotBlank() && detectHindiMoodQuery(directQuery) == null) {
             return if (!wantsOffline && isNetworkAvailable()) {
                 launchYouTubeSearch(directQuery, directQuery)
             } else {

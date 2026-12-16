@@ -12,6 +12,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -84,7 +85,7 @@ class OfflineWakeSpotter(
         val frameSamples = 400 // 25ms @ 16kHz
         val recordBufBytes = (minBuf * 2).coerceAtLeast(frameSamples * 8)
 
-        while (running && kotlinx.coroutines.currentCoroutineContext().isActive) {
+        while (running && currentCoroutineContext().isActive) {
             if (isPhoneCallActive()) {
                 delay(700L)
                 continue
@@ -92,20 +93,22 @@ class OfflineWakeSpotter(
 
             var audioRecord: AudioRecord? = null
             try {
-                audioRecord = AudioRecord(
+                val rec = AudioRecord(
                     MediaRecorder.AudioSource.VOICE_RECOGNITION,
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
                     recordBufBytes
                 )
-                if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
-                    audioRecord.release()
+                audioRecord = rec
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    rec.release()
+                    audioRecord = null
                     delay(1000L)
                     continue
                 }
 
-                audioRecord.startRecording()
+                rec.startRecording()
                 val frame = ShortArray(frameSamples)
 
                 // Accumulator for active utterance (max 2.1s = 33600 samples)
@@ -117,12 +120,12 @@ class OfflineWakeSpotter(
                 var noiseFloor = 380.0
                 var lastTriggerMs = 0L
 
-                while (running && kotlinx.coroutines.currentCoroutineContext().isActive) {
+                while (running && currentCoroutineContext().isActive) {
                     if (isPhoneCallActive()) {
                         break // Release mic immediately for incoming/active phone call
                     }
 
-                    val read = audioRecord.read(frame, 0, frame.size)
+                    val read = rec.read(frame, 0, frame.size)
                     if (read <= 0) {
                         delay(20L)
                         continue
