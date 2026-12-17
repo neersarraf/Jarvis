@@ -50,7 +50,9 @@ import com.voiceassist.jarvis.update.ReleaseManifest
 import com.voiceassist.jarvis.update.UpdateCheckResult
 import com.voiceassist.jarvis.voice.JarvisCloudBridge
 import com.voiceassist.jarvis.voice.JarvisWakeForegroundService
+import com.voiceassist.jarvis.voice.OfflineWakeSpotter
 import com.voiceassist.jarvis.voice.OwnerVoiceRecorder
+import com.voiceassist.jarvis.voice.ReliableSpeechRecognizerHelper
 import com.voiceassist.jarvis.voice.SoundCue
 import com.voiceassist.jarvis.voice.SpeakerVoiceVerifier
 import com.voiceassist.jarvis.voice.VoiceCaptureResult
@@ -72,6 +74,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var profileManager: VoiceProfileManager
     private lateinit var voiceVerifier: SpeakerVoiceVerifier
     private lateinit var voiceRecorder: OwnerVoiceRecorder
+    private lateinit var offlineWakeSpotter: OfflineWakeSpotter
     private lateinit var customTriggerStore: CustomTriggerStore
     private lateinit var commandEngine: JarvisCommandEngine
     private lateinit var cloudBridge: JarvisCloudBridge
@@ -80,9 +83,12 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var speechRecognizer: SpeechRecognizer? = null
+    private var wakeCycle: ReliableSpeechRecognizerHelper.WakeCycle? = null
+    private var commandSession: ReliableSpeechRecognizerHelper.CommandSession? = null
+    private var wakeProviderRotation = 0
     private var isListening = false
     private var isWakeListening = false
-    private var wakeWordModeEnabled = false
+    private var wakeWordModeEnabled = true
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeTab = AppTab.JARVIS
 
@@ -133,7 +139,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var bgWakeServiceBtn: Button
     private var selectedGender: VoiceGender = VoiceGender.MALE
     private var selectedLocaleTag: String = "en-IN"
-    private var selectedThresholdPct: Int = 78
+    private var selectedThresholdPct: Int = 68
 
     // Tab 3: Permissions
     private lateinit var permMicStatus: TextView
@@ -172,6 +178,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         profileManager = VoiceProfileManager(this)
         voiceVerifier = SpeakerVoiceVerifier(this)
         voiceRecorder = OwnerVoiceRecorder(this)
+        offlineWakeSpotter = OfflineWakeSpotter(this, voiceVerifier, profileManager)
         customTriggerStore = CustomTriggerStore(this)
         commandEngine = JarvisCommandEngine(this, profileManager, customTriggerStore)
         cloudBridge = JarvisCloudBridge(this)
@@ -182,7 +189,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         selectedGender = currentProfile.gender
         selectedLocaleTag = currentProfile.speechLocaleTag
         wakeWordModeEnabled = currentProfile.wakeWordEnabled
-        selectedThresholdPct = (currentProfile.voiceMatchThreshold * 100f).toInt().coerceIn(65, 90)
+        selectedThresholdPct = (currentProfile.voiceMatchThreshold * 100f).toInt().coerceIn(60, 90)
 
         setContentView(buildRootLayout())
         selectTab(AppTab.JARVIS)
@@ -218,18 +225,19 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (System.currentTimeMillis() - lastUpdateCheckMs >= 60_000L) {
             checkUpdates(autoShowDialog = true)
         }
-        if (wakeWordModeEnabled && !isListening) {
-            startWakeWordStandby()
+        if (wakeWordModeEnabled && !isListening && hasPerm(Manifest.permission.RECORD_AUDIO)) {
+            // Wait 380ms so background service cleanly releases mic before foreground standby starts
+            mainHandler.postDelayed({
+                if (!isFinishing && !isDestroyed && wakeWordModeEnabled && !isListening) {
+                    startWakeWordStandby()
+                }
+            }, 380L)
         }
     }
 
     override fun onPause() {
         super.onPause()
-        isWakeListening = false
-        isListening = false
-        runCatching { speechRecognizer?.cancel() }
-        runCatching { speechRecognizer?.destroy() }
-        speechRecognizer = null
+        stopForegroundMicConsumers()
         // Seamlessly hand off "Hey Jarvis" listening to Background Wake Service when app is minimized/closed
         if (wakeWordModeEnabled && hasPerm(Manifest.permission.RECORD_AUDIO)) {
             if (JarvisWakeForegroundService.isRunning) {
@@ -249,6 +257,13 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         refreshAllDynamicStatuses()
+        if (wakeWordModeEnabled && !isListening && hasPerm(Manifest.permission.RECORD_AUDIO)) {
+            mainHandler.postDelayed({
+                if (!isFinishing && !isDestroyed && wakeWordModeEnabled && !isListening) {
+                    startWakeWordStandby()
+                }
+            }, 350L)
+        }
     }
 
     override fun onInit(status: Int) {
@@ -258,20 +273,35 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 profileManager.applyToTts(engine)
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
-                    override fun onError(utteranceId: String?) {}
-                    override fun onDone(utteranceId: String?) {
+                    override fun onError(utteranceId: String?) {
                         if (utteranceId == UTTERANCE_FOLLOW_UP) {
-                            mainHandler.post {
+                            mainHandler.postDelayed({
                                 if (!isFinishing && !isDestroyed) {
                                     startSpeechRecognition(forWakeWord = false)
                                 }
-                            }
+                            }, 280L)
                         } else if (utteranceId == UTTERANCE_NORMAL && wakeWordModeEnabled) {
                             mainHandler.postDelayed({
                                 if (!isFinishing && !isDestroyed && !isListening && wakeWordModeEnabled) {
                                     startWakeWordStandby()
                                 }
-                            }, 350)
+                            }, 400L)
+                        }
+                    }
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId == UTTERANCE_FOLLOW_UP) {
+                            // 280ms speaker echo clearance before opening mic for clear command listening
+                            mainHandler.postDelayed({
+                                if (!isFinishing && !isDestroyed) {
+                                    startSpeechRecognition(forWakeWord = false)
+                                }
+                            }, 280L)
+                        } else if (utteranceId == UTTERANCE_NORMAL && wakeWordModeEnabled) {
+                            mainHandler.postDelayed({
+                                if (!isFinishing && !isDestroyed && !isListening && wakeWordModeEnabled) {
+                                    startWakeWordStandby()
+                                }
+                            }, 400L)
                         }
                     }
                 })
@@ -282,7 +312,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onDestroy() {
         uiScope.cancel()
         mainHandler.removeCallbacksAndMessages(null)
-        runCatching { speechRecognizer?.destroy() }
+        stopForegroundMicConsumers()
         cloudBridge.stopPlayback()
         tts?.stop()
         tts?.shutdown()
@@ -781,18 +811,18 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         personaCard.addView(floatingOverlaySwitch)
 
-        thresholdLabelText = makeSubtext("Owner Voice Match Sensitivity: ${selectedThresholdPct}% (65% relaxed — 90% strict)")
+        thresholdLabelText = makeSubtext("Owner Voice Match Sensitivity: ${selectedThresholdPct}% (60% relaxed — 90% strict)")
         personaCard.addView(thresholdLabelText)
 
         thresholdSeekBar = SeekBar(this).apply {
-            max = 25 // 65..90
-            progress = (selectedThresholdPct - 65).coerceIn(0, 25)
+            max = 30 // 60..90
+            progress = (selectedThresholdPct - 60).coerceIn(0, 30)
             layoutParams = marginTop(4)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    selectedThresholdPct = 65 + progress
+                    selectedThresholdPct = 60 + progress
                     thresholdLabelText.text =
-                        "Owner Voice Match Sensitivity: ${selectedThresholdPct}% (65% relaxed — 90% strict)"
+                        "Owner Voice Match Sensitivity: ${selectedThresholdPct}% (60% relaxed — 90% strict)"
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {
@@ -998,6 +1028,19 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     // ==================== VOICE INTERACTION & EXECUTION ====================
+    private fun stopForegroundMicConsumers() {
+        isListening = false
+        isWakeListening = false
+        offlineWakeSpotter.stop()
+        wakeCycle?.cancel()
+        wakeCycle = null
+        commandSession?.cancel()
+        commandSession = null
+        runCatching { speechRecognizer?.cancel() }
+        runCatching { speechRecognizer?.destroy() }
+        speechRecognizer = null
+    }
+
     private fun handleMicButtonClick() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             Toast.makeText(this, "Pehle Microphone permission allow karein.", Toast.LENGTH_SHORT).show()
@@ -1005,14 +1048,16 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             return
         }
 
-        if (isListening || isWakeListening) {
-            runCatching { speechRecognizer?.stopListening() }
-            isListening = false
-            isWakeListening = false
+        if (isListening) {
+            stopForegroundMicConsumers()
             updateMicButtonState(false, "Stopped listening.")
+            if (wakeWordModeEnabled) {
+                mainHandler.postDelayed({ startWakeWordStandby() }, 350L)
+            }
             return
         }
 
+        stopForegroundMicConsumers()
         val profile = profileManager.load()
         if (profile.ownerOnlyVoiceLock && voiceVerifier.isEnrolled()) {
             verifyOwnerThenListen()
@@ -1035,8 +1080,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             startWakeWordStandby()
             bgWakeServiceBtn.text = "BACKGROUND WAKE SERVICE: AUTO-ACTIVE ON MINIMIZE"
         } else {
-            isWakeListening = false
-            runCatching { speechRecognizer?.stopListening() }
+            stopForegroundMicConsumers()
             JarvisWakeForegroundService.stop(this)
             bgWakeServiceBtn.text = "START BACKGROUND WAKE SERVICE"
             updateMicButtonState(false, "Wake mode off. Tap mic to speak.")
@@ -1045,7 +1089,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun refreshWakeModeButton() {
         wakeModeButton.text = if (wakeWordModeEnabled) {
-            "HEY JARVIS WAKE MODE: ON (Say 'Hey Jarvis')"
+            "HEY JARVIS WAKE MODE: ON (Direct Boliye)"
         } else {
             "HEY JARVIS WAKE MODE: OFF"
         }
@@ -1056,19 +1100,56 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun startWakeWordStandby() {
-        if (!wakeWordModeEnabled || isListening) return
+        if (!wakeWordModeEnabled || isListening || isFinishing || isDestroyed) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
-        startSpeechRecognition(forWakeWord = true)
+
+        stopForegroundMicConsumers()
+        val cfg = profileManager.load()
+        val assistant = profileManager.assistantDisplayName()
+
+        if (cfg.offlineAudioWakeEnabled && voiceVerifier.hasWakeTemplates()) {
+            // Instant single-pass offline "Hey Jarvis" + owner voice match (zero beep, zero power key!)
+            isWakeListening = true
+            micStatusText.text = "Hands-Free Active: Direct 'Hey $assistant' boliye (Offline Voice Match ON)"
+            offlineWakeSpotter.start(uiScope, object : OfflineWakeSpotter.Listener {
+                override fun onWakeVerified(speakerPct: Int, wakePct: Int) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        isWakeListening = false
+                        val ack = cfg.greetingPrefix.ifBlank { "Yes Boss" }
+                        val line = "$ack, bataiye"
+                        updateMicButtonState(true, "Owner Verified ($speakerPct%) — $line")
+                        replyBadgeText.text = "OWNER VERIFIED ($speakerPct%)"
+                        replyBodyText.text = line
+                        lastSpokenReply = line
+                        speakLocalTts(line, autoListenAfter = true)
+                    }
+                }
+
+                override fun onSpeakerRejected(speakerPct: Int, wakePct: Int) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        profileManager.playCue(SoundCue.ERROR)
+                        micStatusText.text = "Voice Lock Rejected ($speakerPct%) — Sirf owner ki awaaz allow hai."
+                    }
+                }
+            })
+        } else {
+            startSpeechRecognition(forWakeWord = true)
+        }
     }
 
     private fun verifyOwnerThenListen() {
-        profileManager.playCue(SoundCue.WAKE)
-        updateMicButtonState(true, "Owner Voice Check: Boliye 'Hey Jarvis' (1.5 sec)...")
+        stopForegroundMicConsumers()
+        updateMicButtonState(true, "Owner Voice Check: Boliye 'Hey Jarvis' (1.3 sec)...")
         uiScope.launch {
-            when (val capture = voiceRecorder.recordSample(durationMs = 1500)) {
+            when (val capture = voiceRecorder.recordSample(durationMs = 1300)) {
                 is VoiceCaptureResult.Error -> {
                     updateMicButtonState(false, capture.message)
                     profileManager.playCue(SoundCue.ERROR)
+                    if (wakeWordModeEnabled) {
+                        mainHandler.postDelayed({ startWakeWordStandby() }, 500L)
+                    }
                 }
 
                 is VoiceCaptureResult.Success -> {
@@ -1098,131 +1179,106 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun startSpeechRecognition(forWakeWord: Boolean = false) {
-        val localeTag = profileManager.load().speechLocaleTag
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Boliye — ${profileManager.assistantDisplayName()} sun raha hai...")
-        }
+        stopForegroundMicConsumers()
+        val cfg = profileManager.load()
+        val localeTag = cfg.speechLocaleTag
+        val assistant = profileManager.assistantDisplayName()
 
-        if (!forWakeWord) {
-            profileManager.playCue(SoundCue.WAKE)
-        }
+        if (forWakeWord) {
+            isWakeListening = true
+            isListening = false
+            micStatusText.text = "Hands-Free Standby: Direct 'Hey $assistant' boliye..."
+            val cycle = ReliableSpeechRecognizerHelper.WakeCycle(
+                context = this,
+                localeTag = localeTag,
+                assistantName = assistant,
+                callback = object : ReliableSpeechRecognizerHelper.WakeCallback {
+                    override fun onReady() {
+                        if (!isFinishing && !isDestroyed) {
+                            micStatusText.text = "Hands-Free Active: Direct 'Hey $assistant' boliye..."
+                        }
+                    }
 
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            if (!forWakeWord) launchActivitySpeechFallback(intent)
+                    override fun onWakeDetected(fullSpoken: String) {
+                        if (isFinishing || isDestroyed) return
+                        wakeCycle = null
+                        isWakeListening = false
+                        val remainder = ReliableSpeechRecognizerHelper.stripWakePhrase(fullSpoken, assistant)
+                        if (cfg.ownerOnlyVoiceLock && voiceVerifier.isEnrolled()) {
+                            verifyOwnerThenListen()
+                        } else if (remainder.isNotBlank()) {
+                            commandInput.setText(remainder)
+                            executeCommand(remainder)
+                        } else {
+                            val ack = cfg.greetingPrefix.ifBlank { "Yes Boss" }
+                            val line = "$ack, bataiye"
+                            updateMicButtonState(true, "$line — Mic khul raha hai...")
+                            replyBadgeText.text = "WAKE VERIFIED"
+                            replyBodyText.text = line
+                            lastSpokenReply = line
+                            speakLocalTts(line, autoListenAfter = true)
+                        }
+                    }
+
+                    override fun onCycleRestart(delayMs: Long) {
+                        if (isFinishing || isDestroyed) return
+                        wakeCycle = null
+                        isWakeListening = false
+                        wakeProviderRotation++
+                        if (wakeWordModeEnabled && !isListening) {
+                            mainHandler.postDelayed({ startWakeWordStandby() }, delayMs)
+                        }
+                    }
+                }
+            )
+            wakeCycle = cycle
+            cycle.start(providerIndex = wakeProviderRotation)
             return
         }
 
-        runCatching {
-            speechRecognizer?.destroy()
-            val systemComp = JarvisWakeForegroundService.resolveSystemRecognizerComponent(this)
-            val recognizer = if (systemComp != null) {
-                SpeechRecognizer.createSpeechRecognizer(this, systemComp)
-            } else {
-                SpeechRecognizer.createSpeechRecognizer(this)
-            }
-            speechRecognizer = recognizer
-            recognizer.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    if (forWakeWord) {
-                        isWakeListening = true
-                        isListening = false
-                        micStatusText.text = "Wake Standby: Say 'Hey ${profileManager.assistantDisplayName()}'..."
-                    } else {
-                        isListening = true
-                        isWakeListening = false
+        // Direct command listening using ReliableSpeechRecognizerHelper (zero beep-in-mic, multi-provider failover, partial rescue!)
+        isListening = true
+        isWakeListening = false
+        updateMicButtonState(true, "Mic OPEN ($localeTag)... apna command boliye!")
+
+        val session = ReliableSpeechRecognizerHelper.CommandSession(
+            context = this,
+            localeTag = localeTag,
+            callback = object : ReliableSpeechRecognizerHelper.CommandCallback {
+                override fun onReady() {
+                    if (!isFinishing && !isDestroyed) {
                         updateMicButtonState(true, "Sun raha hoon ($localeTag)... abhi boliye!")
                     }
                 }
 
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-
-                override fun onEndOfSpeech() {
-                    if (!forWakeWord) updateMicButtonState(true, "Processing...")
+                override fun onPartial(text: String) {
+                    if (!isFinishing && !isDestroyed) {
+                        micStatusText.text = "Hearing: \"$text\""
+                    }
                 }
 
-                override fun onError(error: Int) {
+                override fun onResult(spoken: String) {
+                    if (isFinishing || isDestroyed) return
+                    commandSession = null
                     isListening = false
-                    isWakeListening = false
-                    if (forWakeWord) {
-                        if (wakeWordModeEnabled) {
-                            mainHandler.postDelayed({ startWakeWordStandby() }, 500)
-                        }
-                        return
-                    }
-                    if (error == SpeechRecognizer.ERROR_CLIENT ||
-                        error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
-                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                    ) {
-                        launchActivitySpeechFallback(intent)
-                    } else {
-                        updateMicButtonState(false, "Awaaz clear nahi aayi (code $error). Dobara tap karke boliye.")
-                        profileManager.playCue(SoundCue.ERROR)
-                    }
+                    updateMicButtonState(false, "Command sun liya: \"$spoken\"")
+                    commandInput.setText(spoken)
+                    executeCommand(spoken)
                 }
 
-                override fun onResults(results: Bundle?) {
+                override fun onFailure(errorCode: Int, reason: String) {
+                    if (isFinishing || isDestroyed) return
+                    commandSession = null
                     isListening = false
-                    isWakeListening = false
-                    val spoken = results
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
-
-                    if (forWakeWord) {
-                        val lower = spoken.lowercase()
-                        val assistant = profileManager.assistantDisplayName().lowercase()
-                        if (lower.contains("jarvis") || lower.contains("jarvish") || lower.contains("friday") || lower.contains("जार्विस") || lower.contains(assistant)) {
-                            val profile = profileManager.load()
-                            if (profile.ownerOnlyVoiceLock && voiceVerifier.isEnrolled()) {
-                                verifyOwnerThenListen()
-                            } else {
-                                commandInput.setText(spoken)
-                                executeCommand(spoken)
-                            }
-                        } else if (wakeWordModeEnabled) {
-                            mainHandler.postDelayed({ startWakeWordStandby() }, 350)
-                        }
-                        return
-                    }
-
-                    updateMicButtonState(false, "Tap mic for next command")
-                    if (spoken.isNotEmpty()) {
-                        commandInput.setText(spoken)
-                        executeCommand(spoken)
+                    updateMicButtonState(false, reason)
+                    if (wakeWordModeEnabled) {
+                        mainHandler.postDelayed({ startWakeWordStandby() }, 650L)
                     }
                 }
-
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val partial = partialResults
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
-                    if (partial.isNotEmpty() && !forWakeWord) {
-                        micStatusText.text = "Hearing: \"$partial\""
-                    }
-                }
-
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-            if (forWakeWord) {
-                isWakeListening = true
-                micStatusText.text = "Wake Standby: Say 'Hey ${profileManager.assistantDisplayName()}'..."
-            } else {
-                isListening = true
-                updateMicButtonState(true, "Listening...")
             }
-            recognizer.startListening(intent)
-        }.onFailure {
-            if (!forWakeWord) launchActivitySpeechFallback(intent)
-        }
+        )
+        commandSession = session
+        session.start()
     }
 
     private fun launchActivitySpeechFallback(intent: Intent) {
@@ -1264,6 +1320,33 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun executeCommand(utterance: String) {
         val cfg = profileManager.load()
+        val autoPlaySongQuery = if (cfg.hybridCloudEnabled) {
+            commandEngine.extractOnlineSongAutoPlayQuery(utterance)
+        } else {
+            null
+        }
+        if (autoPlaySongQuery != null) {
+            replyBadgeText.text = "YOUTUBE AUTO-PLAY..."
+            replyBodyText.text = "\"$autoPlaySongQuery\" YouTube par dhoondh kar play kar raha hoon..."
+            uiScope.launch {
+                val directUrl = cloudBridge.resolveYoutubeVideoUrl(
+                    baseUrl = cfg.hybridCloudUrl,
+                    query = autoPlaySongQuery
+                )
+                val result = commandEngine.launchResolvedYouTubeOrSearch(autoPlaySongQuery, directUrl)
+                profileManager.playCue(if (result.success) SoundCue.CONFIRM else SoundCue.ERROR)
+                replyBadgeText.text = result.statusBadge.uppercase()
+                replyBodyText.text = result.spokenText
+                lastSpokenReply = result.spokenText
+                renderQuickReplies(result.quickReplies)
+                speak(result.spokenText, autoListenAfter = result.autoListenFollowUp)
+                recentHistory.add(0, utterance to result.spokenText)
+                if (recentHistory.size > 5) recentHistory.removeAt(recentHistory.lastIndex)
+                renderHistory()
+            }
+            return
+        }
+
         if (cfg.hybridCloudEnabled && commandEngine.isLiveWebOrWeatherQuery(utterance)) {
             replyBadgeText.text = "SEARCHING GOOGLE..."
             replyBodyText.text = "Live weather / Google Search se taza jaankari laa raha hoon..."
@@ -1357,14 +1440,14 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             return
         }
         val nextNum = (voiceVerifier.enrolledSampleCount() + 1).coerceAtMost(SpeakerVoiceVerifier.REQUIRED_SAMPLES)
+        stopForegroundMicConsumers()
         recordSampleBtn.isEnabled = false
         enrollmentProgressBar.visibility = View.VISIBLE
         enrollmentProgressBar.progress = 0
-        enrollmentStatusText.text = "Recording Sample $nextNum/3... Boliye: 'Hey Jarvis, Yes Boss'"
-        profileManager.playCue(SoundCue.WAKE)
+        enrollmentStatusText.text = "Recording Sample $nextNum/3... Sirf boliye: 'Hey Jarvis'"
 
         uiScope.launch {
-            val res = voiceRecorder.recordSample(durationMs = 2200) { pct ->
+            val res = voiceRecorder.recordSample(durationMs = 2000) { pct ->
                 runOnUiThread { enrollmentProgressBar.progress = pct }
             }
             recordSampleBtn.isEnabled = true
@@ -1380,7 +1463,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     profileManager.playCue(SoundCue.CONFIRM)
                     refreshEnrollmentUi()
                     if (count >= SpeakerVoiceVerifier.REQUIRED_SAMPLES) {
-                        val msg = profileManager.formatReply("Aapki awaaz 3 samples ke saath save ho gayi hai. Ab aap Owner Voice Lock ON kar sakte hain.")
+                        val msg = profileManager.formatReply("Aapki awaaz 3 samples ke saath save ho gayi hai. Ab direct Hey Jarvis boliye, bina button dabaye mic khulega.")
                         speak(msg)
                     } else {
                         Toast.makeText(this@SetupActivity, "Sample $count/3 saved! Next sample record karein.", Toast.LENGTH_SHORT).show()
@@ -1395,11 +1478,11 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             Toast.makeText(this, "Pehle 3 voice samples record karein.", Toast.LENGTH_SHORT).show()
             return
         }
+        stopForegroundMicConsumers()
         testVoiceMatchBtn.isEnabled = false
         enrollmentProgressBar.visibility = View.VISIBLE
         enrollmentProgressBar.progress = 0
         enrollmentStatusText.text = "Testing voice... Boliye: 'Hey Jarvis'"
-        profileManager.playCue(SoundCue.WAKE)
 
         uiScope.launch {
             val res = voiceRecorder.recordSample(durationMs = 1800) { pct ->
@@ -1438,7 +1521,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             speechLocaleTag = selectedLocaleTag,
             soundEffectsEnabled = soundFxSwitch.isChecked,
             ownerOnlyVoiceLock = ownerLockSwitch.isChecked && voiceVerifier.isEnrolled(),
-            voiceMatchThreshold = (selectedThresholdPct / 100f).coerceIn(0.65f, 0.90f),
+            voiceMatchThreshold = (selectedThresholdPct / 100f).coerceIn(0.60f, 0.90f),
             sim1Name = sim1Input.text.toString().ifBlank { "Personal" },
             sim2Name = sim2Input.text.toString().ifBlank { "Office" },
             wakeWordEnabled = wakeWordSwitch.isChecked,
@@ -1873,17 +1956,17 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     locale = cfg.speechLocaleTag,
                     onComplete = {
                         if (autoListenAfter) {
-                            mainHandler.post {
+                            mainHandler.postDelayed({
                                 if (!isFinishing && !isDestroyed) {
                                     startSpeechRecognition(forWakeWord = false)
                                 }
-                            }
+                            }, 280L)
                         } else if (wakeWordModeEnabled) {
                             mainHandler.postDelayed({
                                 if (!isFinishing && !isDestroyed && !isListening && wakeWordModeEnabled) {
                                     startWakeWordStandby()
                                 }
-                            }, 350L)
+                            }, 400L)
                         }
                     }
                 )

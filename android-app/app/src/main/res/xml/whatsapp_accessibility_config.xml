@@ -5,4 +5,4 @@
     android:canRetrieveWindowContent="true"
     android:description="@string/accessibility_service_desc"
     android:notificationTimeout="150"
-    android:packageNames="com.whatsapp" />
+    android:packageNames="com.whatsapp,com.whatsapp.w4b" />

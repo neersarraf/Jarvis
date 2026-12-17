@@ -138,8 +138,14 @@ class DeviceHardwareController(private val context: Context) {
             return openSystemSettingsPanel(Settings.ACTION_SOUND_SETTINGS, "Sound aur Ringtone settings khol di hain.", "Sound Settings")
         }
 
-        // 10. Phone Health, Free Storage & RAM Diagnostics
-        if (Regex("\\b(storage|memory|ram|phone\\s+health|system\\s+status|kitna\\s+space|kitni\\s+memory)\\b").containsMatchIn(lower)) {
+        // 10. Phone Health, Free Storage & RAM Diagnostics (avoid matching contact names like "Call Ram" or "WhatsApp Ram")
+        val isContactOrMediaCmd = Regex("\\b(call|dial|ring|whatsapp|sms|message|bhajan|song|gaana|gana)\\b").containsMatchIn(lower)
+        if (!isContactOrMediaCmd && Regex(
+                "\\b(phone\\s+health|system\\s+status|kitna\\s+space|kitni\\s+memory|" +
+                    "(?:free|check|available|kitna|kitni|phone)\\s+(?:ram|storage|memory)|" +
+                    "(?:ram|storage|memory)\\s+(?:kitna|kitni|free|status|batao|check|usage|kitne|khali))\\b"
+            ).containsMatchIn(lower)
+        ) {
             return readPhoneHealthSummary()
         }
 
@@ -161,11 +167,15 @@ class DeviceHardwareController(private val context: Context) {
     fun setMuteState(mute: Boolean): HardwareActionResult {
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val direction = if (mute) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE
-        audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
-        return HardwareActionResult(
-            spokenText = if (mute) "Media sound mute kar diya hai." else "Media sound unmute kar diya hai.",
-            statusBadge = if (mute) "Muted" else "Unmuted"
-        )
+        return runCatching {
+            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+            HardwareActionResult(
+                spokenText = if (mute) "Media sound mute kar diya hai." else "Media sound unmute kar diya hai.",
+                statusBadge = if (mute) "Muted" else "Unmuted"
+            )
+        }.getOrElse {
+            HardwareActionResult("Sound badalne ke liye DND permission chahiye.", "Audio Restricted", false)
+        }
     }
 
     fun setStreamVolumePercent(streamType: Int, percent: Int, label: String): HardwareActionResult {
@@ -314,11 +324,19 @@ class DeviceHardwareController(private val context: Context) {
             )
         }
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        audio.ringerMode = mode
-        return when (mode) {
-            AudioManager.RINGER_MODE_SILENT -> HardwareActionResult("Phone silent mode par kar diya hai.", "Silent")
-            AudioManager.RINGER_MODE_VIBRATE -> HardwareActionResult("Phone vibrate mode par set ho gaya hai.", "Vibrate")
-            else -> HardwareActionResult("Phone normal ring mode par set kar diya hai.", "Normal Ring")
+        return runCatching {
+            audio.ringerMode = mode
+            when (mode) {
+                AudioManager.RINGER_MODE_SILENT -> HardwareActionResult("Phone silent mode par kar diya hai.", "Silent")
+                AudioManager.RINGER_MODE_VIBRATE -> HardwareActionResult("Phone vibrate mode par set ho gaya hai.", "Vibrate")
+                else -> HardwareActionResult("Phone normal ring mode par set kar diya hai.", "Normal Ring")
+            }
+        }.getOrElse {
+            HardwareActionResult(
+                spokenText = "Ringer mode badalne ke liye Do Not Disturb access allow karein.",
+                statusBadge = "Need DND Access",
+                success = false
+            )
         }
     }
 
@@ -361,8 +379,12 @@ class DeviceHardwareController(private val context: Context) {
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val maxVol = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         val target = ((percent.coerceIn(0, 100) / 100f) * maxVol).toInt().coerceIn(0, maxVol)
-        audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI)
-        return HardwareActionResult("Media volume $percent percent set kar diya hai.", "Volume $percent%")
+        return runCatching {
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI)
+            HardwareActionResult("Media volume $percent percent set kar diya hai.", "Volume $percent%")
+        }.getOrElse {
+            HardwareActionResult("Volume update karne me problem aayi.", "Volume Restricted", false)
+        }
     }
 
     fun openWifiPanel(wantsOff: Boolean): HardwareActionResult {

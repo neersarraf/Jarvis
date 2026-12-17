@@ -21,9 +21,12 @@ import kotlin.math.sqrt
 /**
  * Silent, zero-beep offline 16kHz PCM ring-buffer wake-word & owner voice spotter.
  *
- * Uses adaptive noise-floor VAD (Voice Activity Detection) to isolate spoken phrases
- * (0.42s - 1.85s) and immediately runs SpeakerVoiceVerifier.verifyWakeAndSpeaker() on the
- * exact "Hey Jarvis" audio clip in <50ms. Automatically pauses while a phone call is active.
+ * Key real-device upgrades:
+ *  1) 250ms pre-roll ring buffer so the "Hey..." start syllable is NEVER clipped.
+ *  2) Adaptive low-floor VAD (260..2400 RMS) so normal speaking volume from 1-2m triggers reliably.
+ *  3) Releases AudioRecord hardware SYNCHRONOUSLY BEFORE firing onWakeVerified() so Android's
+ *     SpeechRecognizer gets immediate, conflict-free microphone access for the user's command.
+ *  4) Falls back to MediaRecorder.AudioSource.MIC if VOICE_RECOGNITION fails on OEM hardware.
  */
 class OfflineWakeSpotter(
     private val context: Context,
@@ -39,6 +42,8 @@ class OfflineWakeSpotter(
     private var spotterJob: Job? = null
     @Volatile
     private var running = false
+    @Volatile
+    private var activeRecord: AudioRecord? = null
 
     fun isRunning(): Boolean = running
 
@@ -56,8 +61,15 @@ class OfflineWakeSpotter(
         }
     }
 
+    /**
+     * Immediately stops active AudioRecord capture so the microphone is released in <15ms
+     * (never leaves AudioRecord.read() blocking the mic for SpeechRecognizer!).
+     */
     fun stop() {
         running = false
+        val rec = activeRecord
+        activeRecord = null
+        runCatching { rec?.stop() }
         spotterJob?.cancel()
         spotterJob = null
     }
@@ -67,6 +79,30 @@ class OfflineWakeSpotter(
         return am.mode == AudioManager.MODE_IN_CALL ||
             am.mode == AudioManager.MODE_IN_COMMUNICATION ||
             am.mode == AudioManager.MODE_RINGTONE
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openAudioRecord(sampleRate: Int, recordBufBytes: Int): AudioRecord? {
+        val sources = listOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )
+        for (source in sources) {
+            val candidate = runCatching {
+                AudioRecord(
+                    source,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    recordBufBytes
+                )
+            }.getOrNull()
+            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                return candidate
+            }
+            runCatching { candidate?.release() }
+        }
+        return null
     }
 
     @SuppressLint("MissingPermission")
@@ -85,6 +121,10 @@ class OfflineWakeSpotter(
         val frameSamples = 400 // 25ms @ 16kHz
         val recordBufBytes = (minBuf * 2).coerceAtLeast(frameSamples * 8)
 
+        // 250ms pre-roll ring buffer (10 frames) so the beginning of "Hey Jarvis" is never cut off
+        val preRollFrames = 10
+        val preRollSize = frameSamples * preRollFrames
+
         while (running && currentCoroutineContext().isActive) {
             if (isPhoneCallActive()) {
                 delay(700L)
@@ -92,24 +132,22 @@ class OfflineWakeSpotter(
             }
 
             var audioRecord: AudioRecord? = null
+            var verifiedTrigger: Pair<Int, Int>? = null
+
             try {
-                val rec = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    recordBufBytes
-                )
-                audioRecord = rec
-                if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                    rec.release()
-                    audioRecord = null
-                    delay(1000L)
+                val rec = openAudioRecord(sampleRate, recordBufBytes)
+                if (rec == null) {
+                    delay(900L)
                     continue
                 }
-
+                audioRecord = rec
+                activeRecord = rec
                 rec.startRecording()
+
                 val frame = ShortArray(frameSamples)
+                val preRoll = ShortArray(preRollSize)
+                var preRollWrite = 0
+                var preRollFilled = false
 
                 // Accumulator for active utterance (max 2.1s = 33600 samples)
                 val maxSpeechSamples = sampleRate * 21 / 10
@@ -117,16 +155,17 @@ class OfflineWakeSpotter(
                 var speechLen = 0
                 var inSpeech = false
                 var silentFrames = 0
-                var noiseFloor = 380.0
+                var noiseFloor = 190.0
                 var lastTriggerMs = 0L
 
                 while (running && currentCoroutineContext().isActive) {
                     if (isPhoneCallActive()) {
-                        break // Release mic immediately for incoming/active phone call
+                        break
                     }
 
                     val read = rec.read(frame, 0, frame.size)
                     if (read <= 0) {
+                        if (!running) break
                         delay(20L)
                         continue
                     }
@@ -137,20 +176,43 @@ class OfflineWakeSpotter(
                         sumSq += s * s
                     }
                     val rms = sqrt(sumSq / read)
-                    val rms01 = (rms / 7500.0).toFloat().coerceIn(0f, 1f)
+                    val rms01 = (rms / 6500.0).toFloat().coerceIn(0f, 1f)
                     listener.onAudioLevel(rms01)
 
-                    val speechThreshold = (noiseFloor * 2.4).coerceIn(550.0, 3200.0)
+                    val speechThreshold = (noiseFloor * 2.15).coerceIn(260.0, 2400.0)
                     if (!inSpeech) {
-                        // Slowly track ambient noise floor when silent
-                        noiseFloor = noiseFloor * 0.96 + rms * 0.04
+                        noiseFloor = noiseFloor * 0.95 + rms * 0.05
                         if (rms > speechThreshold) {
                             inSpeech = true
                             speechLen = 0
                             silentFrames = 0
-                            val copyCount = read.coerceAtMost(maxSpeechSamples)
-                            System.arraycopy(frame, 0, speechBuf, 0, copyCount)
-                            speechLen = copyCount
+
+                            // Copy 250ms pre-roll audio first so "Hey..." onset is preserved intact
+                            if (preRollFilled) {
+                                val tailLen = preRollSize - preRollWrite
+                                System.arraycopy(preRoll, preRollWrite, speechBuf, 0, tailLen)
+                                System.arraycopy(preRoll, 0, speechBuf, tailLen, preRollWrite)
+                                speechLen = preRollSize
+                            } else if (preRollWrite > 0) {
+                                System.arraycopy(preRoll, 0, speechBuf, 0, preRollWrite)
+                                speechLen = preRollWrite
+                            }
+
+                            val copyCount = read.coerceAtMost(maxSpeechSamples - speechLen)
+                            if (copyCount > 0) {
+                                System.arraycopy(frame, 0, speechBuf, speechLen, copyCount)
+                                speechLen += copyCount
+                            }
+                        } else {
+                            // Append frame into circular pre-roll buffer
+                            val firstPart = read.coerceAtMost(preRollSize - preRollWrite)
+                            System.arraycopy(frame, 0, preRoll, preRollWrite, firstPart)
+                            val secondPart = read - firstPart
+                            if (secondPart > 0) {
+                                System.arraycopy(frame, firstPart, preRoll, 0, secondPart)
+                            }
+                            preRollWrite = (preRollWrite + read) % preRollSize
+                            if (preRollWrite == 0 || preRollFilled) preRollFilled = true
                         }
                     } else {
                         val remaining = maxSpeechSamples - speechLen
@@ -160,19 +222,19 @@ class OfflineWakeSpotter(
                             speechLen += copyCount
                         }
 
-                        if (rms < speechThreshold * 0.72) {
+                        if (rms < speechThreshold * 0.70) {
                             silentFrames++
                         } else {
                             silentFrames = 0
                         }
 
-                        // End utterance after ~275ms silence (11 frames) or buffer full
-                        val utteranceEnded = silentFrames >= 11 || speechLen >= maxSpeechSamples
+                        // End utterance cleanly after ~225ms silence (9 frames) or buffer full
+                        val utteranceEnded = silentFrames >= 9 || speechLen >= maxSpeechSamples
                         if (utteranceEnded) {
                             inSpeech = false
-                            val minSamples = sampleRate * 42 / 100 // 0.42s minimum ("Hey Jarvis")
+                            val minSamples = sampleRate * 40 / 100 // 0.40s minimum ("Hey Jarvis")
                             val now = System.currentTimeMillis()
-                            if (speechLen >= minSamples && (now - lastTriggerMs) > 1600L) {
+                            if (speechLen >= minSamples && (now - lastTriggerMs) > 1400L) {
                                 val clip = speechBuf.copyOf(speechLen)
                                 val cfg = profileManager.load()
                                 val match = verifier.verifyWakeAndSpeaker(
@@ -185,8 +247,7 @@ class OfflineWakeSpotter(
                                 if (match.wakeMatched) {
                                     lastTriggerMs = now
                                     if (!cfg.ownerOnlyVoiceLock || match.speakerVerified) {
-                                        listener.onWakeVerified(spPct, wkPct)
-                                        // Stop loop cleanly so SpeechRecognizer can take mic for command!
+                                        verifiedTrigger = spPct to wkPct
                                         running = false
                                         break
                                     } else {
@@ -200,10 +261,17 @@ class OfflineWakeSpotter(
                     }
                 }
             } catch (_: Throwable) {
-                delay(800L)
+                if (running) delay(700L)
             } finally {
+                if (activeRecord === audioRecord) activeRecord = null
                 runCatching { audioRecord?.stop() }
                 runCatching { audioRecord?.release() }
+            }
+
+            // Fire onWakeVerified ONLY AFTER AudioRecord has been 100% stopped and released!
+            verifiedTrigger?.let { (spPct, wkPct) ->
+                listener.onWakeVerified(spPct, wkPct)
+                return
             }
         }
     }

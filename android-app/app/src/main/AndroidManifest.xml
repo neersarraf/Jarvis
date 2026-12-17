@@ -57,6 +57,8 @@
         <package android:name="com.google.android.gm" />
         <package android:name="com.google.android.youtube" />
         <package android:name="com.google.android.apps.youtube.music" />
+        <package android:name="com.google.android.tts" />
+        <package android:name="com.google.android.googlequicksearchbox" />
         <package android:name="com.google.android.apps.maps" />
     </queries>
 

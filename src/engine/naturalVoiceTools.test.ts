@@ -74,3 +74,20 @@ test('handles 20+ new natural voice commands (health, selfie, shopping, nearby, 
   assert.equal(tryHandleNaturalVoiceTool('Coin toss karo', ctx)?.stage, 'FunVoiceTools');
   assert.equal(tryHandleNaturalVoiceTool('Ek joke sunao', ctx)?.stage, 'FunVoiceTools');
 });
+
+test('never hijacks Call Ram or Play Store search with RAM diagnostics or media intent', () => {
+  const ctx = {
+    assistantName: 'Jarvis',
+    lastSpokenReply: '',
+    hardware: DEFAULT_HARDWARE_STATE,
+    contacts: SEED_CONTACTS,
+    notes: SEED_NOTES,
+  };
+
+  assert.equal(tryHandleNaturalVoiceTool('Call Ram', ctx), null);
+  assert.equal(tryHandleNaturalVoiceTool('WhatsApp Ram hello', ctx), null);
+  assert.equal(
+    tryHandleNaturalVoiceTool('Play Store par Telegram search karo', ctx)?.stage,
+    'PlayStoreSearchIntent'
+  );
+});

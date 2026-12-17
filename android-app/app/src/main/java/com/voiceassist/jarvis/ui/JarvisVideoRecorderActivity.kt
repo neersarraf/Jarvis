@@ -39,6 +39,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.voiceassist.jarvis.voice.JarvisWakeForegroundService
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -114,16 +115,30 @@ class JarvisVideoRecorderActivity : AppCompatActivity() {
             return
         }
 
+        // Pause background wake mic so MediaRecorder has exclusive access to AudioRecord/MIC
+        JarvisWakeForegroundService.pauseForForegroundUi(this)
+
         cameraThread = HandlerThread("JarvisCamera2").apply { start() }
         cameraHandler = Handler(cameraThread!!.looper)
 
         textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                openCameraAndStartRecording()
+                mainHandler.postDelayed({
+                    if (!isFinishing && !isDestroyed && cameraDevice == null) {
+                        openCameraAndStartRecording()
+                    }
+                }, 220L)
             }
             override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
             override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
             override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+        }
+        if (textureView.isAvailable) {
+            mainHandler.postDelayed({
+                if (!isFinishing && !isDestroyed && cameraDevice == null) {
+                    openCameraAndStartRecording()
+                }
+            }, 220L)
         }
     }
 
@@ -338,7 +353,11 @@ class JarvisVideoRecorderActivity : AppCompatActivity() {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val displayName = "Jarvis_$timestamp.mp4"
 
-        recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+        runCatching {
+            recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+        }.onFailure {
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+        }
         recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
         recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
 
@@ -381,13 +400,18 @@ class JarvisVideoRecorderActivity : AppCompatActivity() {
         recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
         recorder.setAudioEncodingBitRate(128_000)
         recorder.setAudioSamplingRate(44_100)
-        recorder.setOrientationHint(if (useFrontCamera) 270 else 90)
+        val sensorOrientation = runCatching {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            cm.getCameraCharacteristics(cameraId).get(CameraCharacteristics.SENSOR_ORIENTATION)
+        }.getOrNull() ?: if (useFrontCamera) 270 else 90
+        recorder.setOrientationHint(sensorOrientation)
         recorder.prepare()
         return recorder
     }
 
     private fun stopRecorderOnly(saveToGallery: Boolean) {
         val wasRecording = isRecording
+        val elapsedMs = if (startedAtMs > 0L) System.currentTimeMillis() - startedAtMs else 0L
         isRecording = false
         isActiveRecording = false
         mainHandler.removeCallbacks(timerTicker)
@@ -396,8 +420,12 @@ class JarvisVideoRecorderActivity : AppCompatActivity() {
         runCatching { captureSession?.close() }
         captureSession = null
 
+        var stopSucceeded = false
         if (wasRecording) {
-            runCatching { mediaRecorder?.stop() }
+            stopSucceeded = runCatching {
+                mediaRecorder?.stop()
+                true
+            }.getOrDefault(false)
         }
         runCatching { mediaRecorder?.reset() }
         runCatching { mediaRecorder?.release() }
@@ -409,7 +437,8 @@ class JarvisVideoRecorderActivity : AppCompatActivity() {
         runCatching { outputPfd?.close() }
         outputPfd = null
 
-        if (saveToGallery) {
+        val shouldKeepFile = saveToGallery && stopSucceeded && elapsedMs >= 600L
+        if (shouldKeepFile) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 outputUri?.let { uri ->
                     val doneValues = ContentValues().apply {
@@ -421,6 +450,13 @@ class JarvisVideoRecorderActivity : AppCompatActivity() {
                 legacyOutputFile?.let { file ->
                     MediaScannerConnection.scanFile(this, arrayOf(file.absolutePath), arrayOf("video/mp4"), null)
                 }
+            }
+        } else {
+            // Delete corrupt/empty pending file so Gallery never shows a broken 0-byte video
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                outputUri?.let { uri -> runCatching { contentResolver.delete(uri, null, null) } }
+            } else {
+                legacyOutputFile?.let { file -> runCatching { file.delete() } }
             }
         }
         outputUri = null
@@ -442,6 +478,7 @@ class JarvisVideoRecorderActivity : AppCompatActivity() {
         runCatching { cameraThread?.quitSafely() }
         cameraThread = null
         cameraHandler = null
+        JarvisWakeForegroundService.resumeAfterForegroundUi(this)
         super.onDestroy()
     }
 

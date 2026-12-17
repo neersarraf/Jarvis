@@ -1,7 +1,9 @@
 package com.voiceassist.jarvis.voice
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -10,14 +12,27 @@ import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
 import android.speech.RecognitionListener
 import android.speech.RecognitionService
-import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import androidx.core.content.ContextCompat
 
+/**
+ * System Default Digital Assistant service:
+ * Automatically starts the Hands-Free "Hey Jarvis" background wake service in onReady()
+ * so the user NEVER needs to press the Power Key or even open the app to speak "Hey Jarvis"!
+ */
 class AssistantVoiceInteractionService : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val cfg = VoiceProfileManager(this).load()
+        if (hasMic && cfg.wakeWordEnabled && !JarvisWakeForegroundService.isRunning) {
+            runCatching { JarvisWakeForegroundService.start(this) }
+        }
     }
 }
 
@@ -28,9 +43,9 @@ class AssistantSessionService : VoiceInteractionSessionService() {
 }
 
 /**
- * System-level Default Assistant overlay session (triggered by holding Power/Home button
- * from ANY app or lock screen): speaks "Yes Boss, bataiye", opens system mic, executes the
- * command via JarvisCommandEngine, and speaks the reply hands-free.
+ * System-level Default Assistant session (if user ever triggers Power/Home button):
+ * Uses ReliableSpeechRecognizerHelper with 280ms post-TTS echo clearance, multi-provider
+ * failover, and partial-transcript rescue so it NEVER falsely fails with "Awaaz clear nahi aayi".
  */
 class AssistantSession(context: Context) : VoiceInteractionSession(context), TextToSpeech.OnInitListener {
 
@@ -41,7 +56,7 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context), Tex
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var pendingSpeech: Pair<String, Boolean>? = null
-    private var recognizer: SpeechRecognizer? = null
+    private var commandSession: ReliableSpeechRecognizerHelper.CommandSession? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -57,12 +72,14 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context), Tex
                     override fun onStart(utteranceId: String?) {}
                     override fun onError(utteranceId: String?) {
                         if (utteranceId == UTT_LISTEN) {
-                            mainHandler.post { openCommandMic() }
+                            mainHandler.postDelayed({ openCommandMic() }, 280L)
                         }
                     }
                     override fun onDone(utteranceId: String?) {
                         if (utteranceId == UTT_LISTEN) {
-                            mainHandler.post { openCommandMic() }
+                            mainHandler.postDelayed({ openCommandMic() }, 280L)
+                        } else if (utteranceId == UTT_DONE) {
+                            mainHandler.postDelayed({ finish() }, 400L)
                         }
                     }
                 })
@@ -77,64 +94,30 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context), Tex
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
         JarvisWakeForegroundService.pauseForForegroundUi(context)
-        profileManager.playCue(SoundCue.WAKE)
         val ack = profileManager.load().greetingPrefix.ifBlank { "Yes Boss" }
         speakOut("$ack, bataiye", listenAfter = true)
     }
 
     private fun openCommandMic() {
-        runCatching {
-            recognizer?.destroy()
-            val comp = JarvisWakeForegroundService.resolveSystemRecognizerComponent(context)
-            val sr = if (comp != null) {
-                SpeechRecognizer.createSpeechRecognizer(context, comp)
-            } else {
-                SpeechRecognizer.createSpeechRecognizer(context)
-            }
-            recognizer = sr
-
-            val localeTag = profileManager.load().speechLocaleTag
-            val listenIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            }
-
-            sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    profileManager.playCue(SoundCue.WAKE)
-                }
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {}
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-                override fun onPartialResults(partialResults: Bundle?) {}
-
-                override fun onError(error: Int) {
-                    profileManager.playCue(SoundCue.ERROR)
-                    speakOut("Awaaz clear nahi aayi, dobara try karein.", listenAfter = false)
-                }
-
-                override fun onResults(results: Bundle?) {
-                    val spoken = results
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
-                    if (spoken.isBlank()) {
-                        finish()
-                        return
-                    }
+        commandSession?.cancel()
+        val localeTag = profileManager.load().speechLocaleTag
+        val session = ReliableSpeechRecognizerHelper.CommandSession(
+            context = context,
+            localeTag = localeTag,
+            callback = object : ReliableSpeechRecognizerHelper.CommandCallback {
+                override fun onResult(spoken: String) {
                     val result = commandEngine.execute(spoken)
                     profileManager.playCue(if (result.success) SoundCue.CONFIRM else SoundCue.ERROR)
                     speakOut(result.spokenText, listenAfter = result.autoListenFollowUp)
                 }
-            })
-            sr.startListening(listenIntent)
-        }.onFailure {
-            speakOut("Microphone available nahi hai.", listenAfter = false)
-        }
+
+                override fun onFailure(errorCode: Int, reason: String) {
+                    speakOut("Koi command sunai nahi diya, jab zaroorat ho Hey Jarvis boliyega.", listenAfter = false)
+                }
+            }
+        )
+        commandSession = session
+        session.start()
     }
 
     private fun speakOut(text: String, listenAfter: Boolean) {
@@ -149,16 +132,17 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context), Tex
     }
 
     override fun onHide() {
-        runCatching { recognizer?.destroy() }
-        recognizer = null
+        mainHandler.removeCallbacksAndMessages(null)
+        commandSession?.cancel()
+        commandSession = null
         JarvisWakeForegroundService.resumeAfterForegroundUi(context)
         super.onHide()
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
-        runCatching { recognizer?.destroy() }
-        recognizer = null
+        commandSession?.cancel()
+        commandSession = null
         tts?.stop()
         tts?.shutdown()
         tts = null
@@ -172,15 +156,77 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context), Tex
     }
 }
 
+/**
+ * Delegates any system RecognitionService bind cleanly to the device's real Google/OEM
+ * SpeechRecognizer instead of failing with ERROR_CLIENT.
+ */
 class AssistantRecognitionService : RecognitionService() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var proxyRecognizer: SpeechRecognizer? = null
+
     override fun onStartListening(recognizerIntent: Intent, listener: Callback) {
-        // Real recognition is delegated to the device's system Google SpeechRecognitionService.
-        runCatching { listener.error(SpeechRecognizer.ERROR_CLIENT) }
+        mainHandler.post {
+            runCatching { proxyRecognizer?.destroy() }
+            val providers = ReliableSpeechRecognizerHelper.resolveProviders(this)
+            val external = providers.firstOrNull { !it.useOnDeviceApi && it.component != null }
+                ?: providers.firstOrNull { it.useOnDeviceApi }
+
+            val sr = external?.let { ReliableSpeechRecognizerHelper.createRecognizer(this, it) }
+            if (sr == null) {
+                runCatching { listener.error(SpeechRecognizer.ERROR_CLIENT) }
+                return@post
+            }
+            proxyRecognizer = sr
+            sr.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    runCatching { listener.readyForSpeech(params ?: Bundle()) }
+                }
+                override fun onBeginningOfSpeech() {
+                    runCatching { listener.beginningOfSpeech() }
+                }
+                override fun onRmsChanged(rmsdB: Float) {
+                    runCatching { listener.rmsChanged(rmsdB) }
+                }
+                override fun onBufferReceived(buffer: ByteArray?) {
+                    if (buffer != null) runCatching { listener.bufferReceived(buffer) }
+                }
+                override fun onEndOfSpeech() {
+                    runCatching { listener.endOfSpeech() }
+                }
+                override fun onError(error: Int) {
+                    runCatching { listener.error(error) }
+                }
+                override fun onResults(results: Bundle?) {
+                    runCatching { listener.results(results ?: Bundle()) }
+                }
+                override fun onPartialResults(partialResults: Bundle?) {
+                    runCatching { listener.partialResults(partialResults ?: Bundle()) }
+                }
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+            runCatching { sr.startListening(recognizerIntent) }
+                .onFailure { runCatching { listener.error(SpeechRecognizer.ERROR_CLIENT) } }
+        }
     }
 
-    override fun onCancel(listener: Callback) {}
+    override fun onCancel(listener: Callback) {
+        mainHandler.post {
+            runCatching { proxyRecognizer?.cancel() }
+            runCatching { proxyRecognizer?.destroy() }
+            proxyRecognizer = null
+        }
+    }
 
     override fun onStopListening(listener: Callback) {
-        runCatching { listener.endOfSpeech() }
+        mainHandler.post {
+            runCatching { proxyRecognizer?.stopListening() }
+        }
+    }
+
+    override fun onDestroy() {
+        runCatching { proxyRecognizer?.destroy() }
+        proxyRecognizer = null
+        super.onDestroy()
     }
 }

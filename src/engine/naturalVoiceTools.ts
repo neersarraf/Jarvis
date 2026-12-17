@@ -28,7 +28,9 @@ export interface NaturalVoiceToolResult {
 
 const DEVANAGARI_REPLACEMENTS: Array<[string, string]> = [
   ['हे जार्विस', 'hey jarvis'],
+  ['हे जर्विस', 'hey jarvis'],
   ['जार्विस', 'jarvis'],
+  ['जर्विस', 'jarvis'],
   ['नोटिफिकेशन', 'notification'],
   ['नोटिफिकेशंस', 'notifications'],
   ['व्हाट्सएप', 'whatsapp'],

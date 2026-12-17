@@ -23,6 +23,7 @@ import android.telecom.TelecomManager
 import android.telephony.SmsManager
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
+import com.voiceassist.jarvis.accessibility.WhatsAppAccessibilityService
 import com.voiceassist.jarvis.hardware.DeviceHardwareController
 import com.voiceassist.jarvis.media.LocalMusicPlayer
 import com.voiceassist.jarvis.notifications.AssistantNotificationListenerService
@@ -98,9 +99,17 @@ class JarvisCommandEngine(
                 pendingPrompt = null
                 return ok("Theek hai, cancel kar diya.", "Cancelled")
             }
-            when (activePrompt) {
-                is PendingPrompt.AwaitingSim -> return resolveSimReply(activePrompt, lowerReply)
-                is PendingPrompt.AwaitingMusicMood -> return resolveMusicMoodReply(activePrompt, cleaned, lowerReply)
+            // If user starts a brand-new unrelated command, break out of the pending prompt instead of getting stuck
+            val looksLikeNewCommand = Regex(
+                "\\b(hey\\s+jarvis|jarvis|torch|flashlight|video|selfie|photo|camera|whatsapp|sms|alarm|timer|battery|health|brightness|volume|wifi|wi-fi|bluetooth|dnd|silent|open\\s+|kholo|play\\s+store|amazon|flipkart|google|youtube\\s+par|paas\\s+me|navigate|rasta|emergency|sos|joke|call\\s+)\\b"
+            ).containsMatchIn(lowerReply)
+            if (looksLikeNewCommand) {
+                pendingPrompt = null
+            } else {
+                when (activePrompt) {
+                    is PendingPrompt.AwaitingSim -> return resolveSimReply(activePrompt, lowerReply)
+                    is PendingPrompt.AwaitingMusicMood -> return resolveMusicMoodReply(activePrompt, cleaned, lowerReply)
+                }
             }
         }
 
@@ -112,7 +121,7 @@ class JarvisCommandEngine(
         }
 
         val rawLower = cleaned.lowercase(Locale.ROOT)
-        val wakeMatch = Regex("^(hey\\s+|ok\\s+|okay\\s+|hello\\s+|hi\\s+|suno\\s+)?(jarvis|jarvish|friday)[,!?.\\s]*")
+        val wakeMatch = Regex("^(hey\\s+|ok\\s+|okay\\s+|hello\\s+|hi\\s+|suno\\s+)?(jarvis|jarvish|jarves|jarviz|jarvs|charvis|garvis|javis|friday)[,!?.\\s]*")
             .find(rawLower)
         val lower = if (wakeMatch != null) {
             rawLower.removeRange(wakeMatch.range).trim()
@@ -1129,7 +1138,9 @@ class JarvisCommandEngine(
             lower.contains("call lagao") ||
             lower.contains("call karo") ||
             lower.contains("कॉल") ||
-            lower.contains("फोन")
+            lower.contains("फोन करो") ||
+            lower.contains("फोन लगाओ") ||
+            lower.contains("फोन मिलाओ")
     }
 
     private fun handleCall(cleaned: String, lower: String): JarvisActionOutput {
@@ -1169,6 +1180,21 @@ class JarvisCommandEngine(
         }
 
         val cfg = profileManager.load()
+        // If phone has only 1 active SIM, place the call immediately instead of asking SIM 1 vs SIM 2
+        val hasPhoneStatePerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPhoneStatePerm) {
+            val simCount = runCatching {
+                val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+                telecom?.callCapablePhoneAccounts?.size ?: 0
+            }.getOrDefault(0)
+            if (simCount == 1) {
+                return placeCallOnSim(displayName, numberToDial, 0, cfg.sim1Name, wantsSpeaker)
+            }
+        }
+
         pendingPrompt = PendingPrompt.AwaitingSim(displayName, numberToDial, wantsSpeaker)
         return JarvisActionOutput(
             spokenText = profileManager.formatReply(
@@ -1261,9 +1287,11 @@ class JarvisCommandEngine(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return runCatching {
+            WhatsAppAccessibilityService.armAutoSend()
             context.startActivity(intent)
             ok("${contact?.first ?: targetName} ka WhatsApp chat message ke saath khol diya.", "WhatsApp Opened")
         }.getOrElse {
+            WhatsAppAccessibilityService.pendingExplicitSend = false
             fail("WhatsApp open nahi ho paya.", "WhatsApp Error")
         }
     }
@@ -1390,6 +1418,7 @@ class JarvisCommandEngine(
     }
 
     private fun isMediaIntent(lower: String): Boolean {
+        if (lower.contains("play store") || lower.contains("playstore")) return false
         return lower.contains("play") ||
             lower.contains("pause") ||
             lower.contains("gana") ||
@@ -1457,7 +1486,7 @@ class JarvisCommandEngine(
 
     fun extractOnlineSongAutoPlayQuery(rawUtterance: String): String? {
         val lower = rawUtterance.trim().lowercase(Locale.ROOT)
-        if (lower.contains("offline") || lower.contains("local")) return null
+        if (lower.contains("offline") || lower.contains("local") || lower.contains("play store") || lower.contains("playstore")) return null
         if (!isMediaIntent(lower)) return null
         if (lower.contains("pause") || lower.contains("stop") || lower.contains("band") || lower.contains("next") || lower.contains("previous") || lower.contains("volume")) {
             return null

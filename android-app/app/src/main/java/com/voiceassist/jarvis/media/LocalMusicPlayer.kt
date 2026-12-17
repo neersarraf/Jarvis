@@ -5,6 +5,8 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -31,6 +33,7 @@ object LocalMusicPlayer {
     private var playlist: List<LocalAudioTrack> = emptyList()
     private var currentIndex: Int = -1
     private var appContext: Context? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
 
     fun hasAudioPermission(context: Context): Boolean {
         val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -169,14 +172,59 @@ object LocalMusicPlayer {
             player?.release()
         }
         player = null
+        abandonAudioFocus()
     }
 
-    private fun startTrackAt(index: Int): LocalAudioTrack? {
+    private fun requestAudioFocus(ctx: Context) {
+        runCatching {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener { change ->
+                        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                            pause()
+                        }
+                    }
+                    .build()
+                audioFocusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            }
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        val ctx = appContext ?: return
+        runCatching {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+                audioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(null)
+            }
+        }
+    }
+
+    private fun startTrackAt(index: Int, attempt: Int = 0): LocalAudioTrack? {
         val ctx = appContext ?: return null
         val track = playlist.getOrNull(index) ?: return null
         stop()
+        requestAudioFocus(ctx)
+        var created: MediaPlayer? = null
         return runCatching {
             val mp = MediaPlayer().apply {
+                created = this
                 setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -185,12 +233,30 @@ object LocalMusicPlayer {
                 )
                 setDataSource(ctx, track.uri)
                 setOnCompletionListener { playNext() }
+                setOnErrorListener { _, _, _ ->
+                    stop()
+                    if (attempt < 2 && playlist.size > 1) {
+                        val nextIdx = (index + 1) % playlist.size
+                        startTrackAt(nextIdx, attempt + 1)
+                    }
+                    true
+                }
                 prepare()
                 start()
             }
             player = mp
             currentIndex = index
             track
-        }.getOrNull()
+        }.getOrElse {
+            runCatching { created?.release() }
+            player = null
+            if (attempt < 2 && playlist.size > 1) {
+                val nextIdx = (index + 1) % playlist.size
+                startTrackAt(nextIdx, attempt + 1)
+            } else {
+                abandonAudioFocus()
+                null
+            }
+        }
     }
 }

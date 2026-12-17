@@ -11,6 +11,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class CloudSearchResponse(
     val spokenReply: String,
@@ -127,9 +128,17 @@ class JarvisCloudBridge(private val context: Context) {
         } ?: return false
 
         return withContext(Dispatchers.Main) {
+            var created: MediaPlayer? = null
+            val completedOnce = AtomicBoolean(false)
+            fun finishOnce() {
+                if (completedOnce.compareAndSet(false, true)) {
+                    onComplete?.invoke()
+                }
+            }
             runCatching {
                 stopPlayback()
                 val player = MediaPlayer().apply {
+                    created = this
                     setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_ASSISTANT)
@@ -139,10 +148,11 @@ class JarvisCloudBridge(private val context: Context) {
                     setDataSource(wavFile.absolutePath)
                     setOnCompletionListener {
                         stopPlayback()
-                        onComplete?.invoke()
+                        finishOnce()
                     }
                     setOnErrorListener { _, _, _ ->
                         stopPlayback()
+                        finishOnce()
                         true
                     }
                     prepare()
@@ -150,7 +160,11 @@ class JarvisCloudBridge(private val context: Context) {
                 }
                 activePlayer = player
                 true
-            }.getOrDefault(false)
+            }.getOrElse {
+                runCatching { created?.release() }
+                activePlayer = null
+                false
+            }
         }
     }
 

@@ -348,7 +348,7 @@ class SpeakerVoiceVerifier(context: Context) {
         private const val FEATURE_DIM = 13 // 10 vocal bands + pitch + tilt + zcr
         private const val ENVELOPE_DIM = 24 // 24-bin trimmed syllable cadence contour
         const val REQUIRED_SAMPLES = 3
-        const val DEFAULT_THRESHOLD = 0.78f
-        const val DEFAULT_WAKE_THRESHOLD = 0.76f
+        const val DEFAULT_THRESHOLD = 0.68f
+        const val DEFAULT_WAKE_THRESHOLD = 0.62f
     }
 }

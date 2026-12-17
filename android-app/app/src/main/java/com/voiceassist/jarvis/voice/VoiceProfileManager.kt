@@ -34,7 +34,7 @@ data class VoiceProfileConfig(
     val voiceMatchThreshold: Float = SpeakerVoiceVerifier.DEFAULT_THRESHOLD,
     val sim1Name: String = "Personal",
     val sim2Name: String = "Office",
-    val wakeWordEnabled: Boolean = false,
+    val wakeWordEnabled: Boolean = true,
     val offlineAudioWakeEnabled: Boolean = true,
     val floatingOverlayEnabled: Boolean = true,
     val hdNaturalVoicePreferred: Boolean = true,
@@ -60,10 +60,10 @@ class VoiceProfileManager(context: Context) {
             speechLocaleTag = rawLocale.ifBlank { DEFAULT_LOCALE },
             soundEffectsEnabled = prefs.getBoolean(KEY_SOUND_FX, true),
             ownerOnlyVoiceLock = prefs.getBoolean(KEY_OWNER_LOCK, false),
-            voiceMatchThreshold = prefs.getFloat(KEY_VOICE_THRESHOLD, SpeakerVoiceVerifier.DEFAULT_THRESHOLD).coerceIn(0.65f, 0.90f),
+            voiceMatchThreshold = prefs.getFloat(KEY_VOICE_THRESHOLD, SpeakerVoiceVerifier.DEFAULT_THRESHOLD).coerceIn(0.60f, 0.90f),
             sim1Name = rawSim1.ifBlank { DEFAULT_SIM1 },
             sim2Name = rawSim2.ifBlank { DEFAULT_SIM2 },
-            wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD, false),
+            wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD, true),
             offlineAudioWakeEnabled = prefs.getBoolean(KEY_OFFLINE_AUDIO_WAKE, true),
             floatingOverlayEnabled = prefs.getBoolean(KEY_FLOATING_OVERLAY, true),
             hdNaturalVoicePreferred = prefs.getBoolean(KEY_HD_NATURAL_VOICE, true),
@@ -85,7 +85,7 @@ class VoiceProfileManager(context: Context) {
             .putString(KEY_LOCALE, cleanedLocale)
             .putBoolean(KEY_SOUND_FX, config.soundEffectsEnabled)
             .putBoolean(KEY_OWNER_LOCK, config.ownerOnlyVoiceLock)
-            .putFloat(KEY_VOICE_THRESHOLD, config.voiceMatchThreshold.coerceIn(0.65f, 0.90f))
+            .putFloat(KEY_VOICE_THRESHOLD, config.voiceMatchThreshold.coerceIn(0.60f, 0.90f))
             .putString(KEY_SIM1_NAME, cleanedSim1)
             .putString(KEY_SIM2_NAME, cleanedSim2)
             .putBoolean(KEY_WAKE_WORD, config.wakeWordEnabled)

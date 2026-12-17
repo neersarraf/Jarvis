@@ -12,17 +12,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.core.app.NotificationCompat
@@ -36,19 +30,20 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 /**
  * 100% Standalone Background Hands-Free Voice Assistant Service (Android 14+ FOREGROUND_SERVICE_MICROPHONE).
  *
- * Works even when the app is completely closed, minimized, or over any other app:
- *  1) Uses OfflineWakeSpotter (silent 16kHz PCM ring buffer, zero beep spam) when "Hey Jarvis" templates are enrolled,
- *     verifying BOTH wake phrase AND Owner Voiceprint in a single pass (<50ms). Falls back seamlessly to system
- *     SpeechRecognizer standby if templates are not enrolled yet.
- *  2) Holds a lightweight PARTIAL_WAKE_LOCK during standby & auto-pauses whenever a phone call is active.
- *  3) Shows JarvisFloatingOverlayController on top of any open app ("Yes Boss, bataiye — Listening...").
- *  4) Speaks "Yes Boss, bataiye" via zero-latency TTS -> immediately opens command mic -> executes command directly
- *     (Call, Auto-Start Video Record, Auto-Play YouTube / Offline MP3, Open Any App, Read Notifications, etc.).
+ * Works completely hands-free WITHOUT pressing Power Key or opening the app:
+ *  1) Listens directly for "Hey Jarvis" / "हे जर्विस" using OfflineWakeSpotter (silent 16kHz PCM
+ *     with 250ms pre-roll + instant owner voice match) when enrolled, OR ReliableSpeechRecognizerHelper
+ *     multi-provider wake cycle when not yet enrolled.
+ *  2) Releases mic hardware cleanly before TTS speaks "Yes Boss, bataiye", then waits 280ms for
+ *     speaker echo clearance before opening ReliableSpeechRecognizerHelper.CommandSession (zero
+ *     beep-in-mic, automatic provider failover, 5.5s speech window, and partial-transcript rescue).
+ *  3) Shows JarvisFloatingOverlayController on top of any open app with live audio waveform & text.
+ *  4) Executes the spoken command immediately (Call, Video Record, Music, Open App, Notifications, etc.)
+ *     and seamlessly returns to hands-free "Hey Jarvis" standby.
  */
 class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
 
@@ -68,10 +63,11 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
     private var wakeLock: PowerManager.WakeLock? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
-    private var recognizer: SpeechRecognizer? = null
+    private var wakeCycle: ReliableSpeechRecognizerHelper.WakeCycle? = null
+    private var commandSession: ReliableSpeechRecognizerHelper.CommandSession? = null
+    private var wakeProviderRotation = 0
     private var state: ListenState = ListenState.WAKE_STANDBY
     private var isActive = false
-    private var wakeHandledInCurrentCycle = false
 
     override fun onCreate() {
         super.onCreate()
@@ -113,14 +109,15 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
                 updateNotification(msg)
                 showOverlayIfEnabled(
                     title = "${profileManager.assistantDisplayName()} · Listening",
-                    subtitle = "Mic OPEN — Call, Video Record, Song, Open App...",
+                    subtitle = "Mic OPEN — Boliye (Call, Video, Song, Open App...)",
                     accentHex = "#10B981"
                 )
-                scheduleCommandRecognizer(delayMs = 100L)
+                // 280ms post-TTS silence buffer so Android speaker echo clears before mic opens
+                scheduleCommandRecognizer(delayMs = 280L)
             }
             else -> {
                 state = ListenState.WAKE_STANDBY
-                updateNotification("Say \"Hey ${profileManager.assistantDisplayName()}\" anytime (Background Ready)")
+                updateNotification("Say \"Hey ${profileManager.assistantDisplayName()}\" anytime (Hands-Free Ready)")
                 enterWakeStandby(delayMs = 350L)
             }
         }
@@ -135,8 +132,7 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
             ACTION_PAUSE_FOR_UI -> {
                 state = ListenState.PAUSED_FOR_UI
                 mainHandler.removeCallbacksAndMessages(null)
-                offlineWakeSpotter.stop()
-                destroyRecognizer()
+                stopAllMicConsumers()
                 floatingOverlay.dismiss()
                 releaseWakeLock()
                 return START_STICKY
@@ -145,15 +141,14 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
                 if (isActive) {
                     acquireWakeLock()
                     state = ListenState.WAKE_STANDBY
-                    updateNotification("Say \"Hey ${profileManager.assistantDisplayName()}\" anytime (Background Ready)")
-                    enterWakeStandby(delayMs = 400L)
+                    updateNotification("Say \"Hey ${profileManager.assistantDisplayName()}\" anytime (Hands-Free Ready)")
+                    enterWakeStandby(delayMs = 450L)
                 }
                 return START_STICKY
             }
             ACTION_TRIGGER_LISTEN_NOW -> {
                 if (!ensureForegroundStarted()) return START_NOT_STICKY
-                offlineWakeSpotter.stop()
-                destroyRecognizer()
+                stopAllMicConsumers()
                 proceedAfterWakeVerified(remainder = "")
                 return START_STICKY
             }
@@ -163,9 +158,17 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
 
         acquireWakeLock()
         state = ListenState.WAKE_STANDBY
-        updateNotification("Say \"Hey ${profileManager.assistantDisplayName()}\" anytime (Background Ready)")
+        updateNotification("Say \"Hey ${profileManager.assistantDisplayName()}\" anytime (Hands-Free Ready)")
         enterWakeStandby(delayMs = 250L)
         return START_STICKY
+    }
+
+    private fun stopAllMicConsumers() {
+        offlineWakeSpotter.stop()
+        wakeCycle?.cancel()
+        wakeCycle = null
+        commandSession?.cancel()
+        commandSession = null
     }
 
     private fun ensureForegroundStarted(): Boolean {
@@ -179,7 +182,7 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
         }
 
         val notification = buildForegroundNotification(
-            "Say \"Hey ${profileManager.assistantDisplayName()}\" anytime (Background Ready)"
+            "Say \"Hey ${profileManager.assistantDisplayName()}\" anytime (Hands-Free Ready)"
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             startForeground(
@@ -221,15 +224,6 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
             am.mode == AudioManager.MODE_RINGTONE
     }
 
-    private fun isNetworkAvailable(): Boolean {
-        return runCatching {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-            val net = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(net) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        }.getOrDefault(false)
-    }
-
     private fun enterWakeStandby(delayMs: Long) {
         if (!isActive || state == ListenState.PAUSED_FOR_UI) return
         mainHandler.removeCallbacksAndMessages(null)
@@ -243,7 +237,10 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
             val cfg = profileManager.load()
             if (cfg.offlineAudioWakeEnabled && voiceVerifier.hasWakeTemplates()) {
                 // Silent, zero-beep offline 16kHz PCM ring buffer with instant single-pass voice match!
-                destroyRecognizer()
+                wakeCycle?.cancel()
+                wakeCycle = null
+                commandSession?.cancel()
+                commandSession = null
                 updateNotification("Offline Wake Ready — Say \"Hey ${profileManager.assistantDisplayName()}\"")
                 offlineWakeSpotter.start(serviceScope, object : OfflineWakeSpotter.Listener {
                     override fun onWakeVerified(speakerPct: Int, wakePct: Int) {
@@ -263,200 +260,127 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
                                 title = "Voice Lock Rejected ($speakerPct%)",
                                 subtitle = "Sirf owner ki awaaz par Jarvis unlock hota hai.",
                                 accentHex = "#F59E0B",
-                                autoDismissMs = 2400L
+                                autoDismissMs = 2200L
                             )
                         }
                     }
                 })
             } else {
-                // Fallback to system SpeechRecognizer standby until user records 3 "Hey Jarvis" samples
+                // Multi-provider wake-word SpeechRecognizer fallback until user enrolls 3 voice samples
                 offlineWakeSpotter.stop()
-                startSystemRecognizer(forCommand = false)
+                startWakeSpeechCycle()
             }
         }, delayMs)
     }
 
-    private fun scheduleCommandRecognizer(delayMs: Long) {
-        if (!isActive || state == ListenState.PAUSED_FOR_UI) return
-        mainHandler.removeCallbacksAndMessages(null)
-        offlineWakeSpotter.stop()
-        mainHandler.postDelayed({ startSystemRecognizer(forCommand = true) }, delayMs)
-    }
-
-    private fun destroyRecognizer() {
-        runCatching { recognizer?.cancel() }
-        runCatching { recognizer?.destroy() }
-        recognizer = null
-    }
-
-    private fun startSystemRecognizer(forCommand: Boolean) {
+    private fun startWakeSpeechCycle() {
         if (!isActive || state == ListenState.PAUSED_FOR_UI) return
         if (isPhoneCallActive()) {
             enterWakeStandby(delayMs = 1500L)
             return
         }
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
-
-        runCatching {
-            destroyRecognizer()
-            wakeHandledInCurrentCycle = false
-
-            val systemComponent = resolveSystemRecognizerComponent(this)
-            val sr = if (systemComponent != null) {
-                SpeechRecognizer.createSpeechRecognizer(this, systemComponent)
-            } else {
-                SpeechRecognizer.createSpeechRecognizer(this)
-            }
-            recognizer = sr
-
-            val localeTag = profileManager.load().speechLocaleTag
-            val listenIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                if (!isNetworkAvailable()) {
-                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                }
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (forCommand) 2000L else 1200L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (forCommand) 1800L else 1000L)
-            }
-
-            sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    if (forCommand) {
-                        profileManager.playCue(SoundCue.WAKE)
-                    }
-                }
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {
-                    if (forCommand) {
-                        val norm = ((rmsdB + 2f) / 12f).coerceIn(0.05f, 1f)
-                        floatingOverlay.updateAudioLevel(norm)
-                    }
-                }
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {}
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-
-                override fun onError(error: Int) {
+        wakeCycle?.cancel()
+        val cfg = profileManager.load()
+        val cycle = ReliableSpeechRecognizerHelper.WakeCycle(
+            context = this,
+            localeTag = cfg.speechLocaleTag,
+            assistantName = profileManager.assistantDisplayName(),
+            callback = object : ReliableSpeechRecognizerHelper.WakeCallback {
+                override fun onWakeDetected(fullSpoken: String) {
                     if (!isActive || state == ListenState.PAUSED_FOR_UI) return
-                    if (forCommand) {
-                        state = ListenState.WAKE_STANDBY
-                        updateNotification("Awaaz clear nahi aayi. Dobara \"Hey ${profileManager.assistantDisplayName()}\" boliye.")
-                        showOverlayIfEnabled(
-                            title = "${profileManager.assistantDisplayName()} · Standby",
-                            subtitle = "Awaaz clear nahi aayi — dobara \"Hey Jarvis\" boliye.",
-                            accentHex = "#F59E0B",
-                            autoDismissMs = 2000L
-                        )
-                        enterWakeStandby(delayMs = 900L)
-                    } else {
-                        val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1500L else 700L
-                        enterWakeStandby(delayMs = backoff)
-                    }
+                    wakeCycle = null
+                    onWakeDetectedFromSpeechRecognizer(fullSpoken)
                 }
 
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val partial = partialResults
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
-                    if (forCommand) {
-                        if (partial.isNotBlank()) {
-                            showOverlayIfEnabled(
-                                title = "${profileManager.assistantDisplayName()} · Listening",
-                                subtitle = "\"$partial\"",
-                                accentHex = "#10B981"
-                            )
-                        }
-                        return
-                    }
-                    if (wakeHandledInCurrentCycle) return
-                    if (isPureWakePhrase(partial)) {
-                        wakeHandledInCurrentCycle = true
-                        destroyRecognizer()
-                        onWakeDetectedFromSpeechRecognizer(partial)
-                    }
+                override fun onCycleRestart(delayMs: Long) {
+                    if (!isActive || state == ListenState.PAUSED_FOR_UI) return
+                    wakeCycle = null
+                    wakeProviderRotation++
+                    enterWakeStandby(delayMs = delayMs)
                 }
-
-                override fun onResults(results: Bundle?) {
-                    if (wakeHandledInCurrentCycle) return
-                    val candidates = results
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        .orEmpty()
-                    val spoken = candidates.firstOrNull()?.trim().orEmpty()
-
-                    if (forCommand) {
-                        destroyRecognizer()
-                        if (spoken.isNotBlank()) {
-                            executeCommandInBackground(spoken)
-                        } else {
-                            floatingOverlay.dismiss()
-                            state = ListenState.WAKE_STANDBY
-                            enterWakeStandby(delayMs = 500L)
-                        }
-                        return
-                    }
-
-                    val matchedWake = candidates.firstOrNull { containsWakePhrase(it) }
-                    if (matchedWake != null) {
-                        wakeHandledInCurrentCycle = true
-                        destroyRecognizer()
-                        onWakeDetectedFromSpeechRecognizer(matchedWake)
-                    } else if (isActive && state != ListenState.PAUSED_FOR_UI) {
-                        enterWakeStandby(delayMs = 350L)
-                    }
-                }
-            })
-
-            sr.startListening(listenIntent)
-        }.onFailure {
-            if (isActive && state != ListenState.PAUSED_FOR_UI) {
-                state = ListenState.WAKE_STANDBY
-                enterWakeStandby(delayMs = 1500L)
             }
+        )
+        wakeCycle = cycle
+        cycle.start(providerIndex = wakeProviderRotation)
+    }
+
+    private fun scheduleCommandRecognizer(delayMs: Long) {
+        if (!isActive || state == ListenState.PAUSED_FOR_UI) return
+        mainHandler.removeCallbacksAndMessages(null)
+        stopAllMicConsumers()
+        mainHandler.postDelayed({ startReliableCommandListener() }, delayMs)
+    }
+
+    private fun startReliableCommandListener() {
+        if (!isActive || state == ListenState.PAUSED_FOR_UI) return
+        if (isPhoneCallActive()) {
+            enterWakeStandby(delayMs = 1500L)
+            return
         }
-    }
 
-    private fun containsWakePhrase(text: String): Boolean {
-        val lower = text.lowercase(Locale.ROOT).trim()
-        val assistant = profileManager.assistantDisplayName().lowercase(Locale.ROOT)
-        return lower.contains("jarvis") ||
-            lower.contains("friday") ||
-            lower.contains("jarvish") ||
-            lower.contains("जार्विस") ||
-            lower.contains(assistant)
-    }
+        val cfg = profileManager.load()
+        val session = ReliableSpeechRecognizerHelper.CommandSession(
+            context = this,
+            localeTag = cfg.speechLocaleTag,
+            callback = object : ReliableSpeechRecognizerHelper.CommandCallback {
+                override fun onReady() {
+                    showOverlayIfEnabled(
+                        title = "${profileManager.assistantDisplayName()} · Sun Raha Hoon",
+                        subtitle = "Abhi boliye — Call, Video, Song, Open App...",
+                        accentHex = "#10B981"
+                    )
+                }
 
-    private fun isPureWakePhrase(text: String): Boolean {
-        val lower = text.lowercase(Locale.ROOT).trim()
-        return Regex("^(hey|ok|okay|hello|hi|suno)?\\s*(jarvis|jarvish|friday|जार्विस)[,!?.\\s]*$")
-            .matches(lower)
-    }
+                override fun onRmsChanged(level01: Float) {
+                    floatingOverlay.updateAudioLevel(level01)
+                }
 
-    private fun stripWakePhrase(text: String): String {
-        return text.trim()
-            .replace(Regex("^(hey\\s+|ok\\s+|okay\\s+|hello\\s+|hi\\s+|suno\\s+)?(jarvis|jarvish|friday|जार्विस)[,!?.\\s]*", RegexOption.IGNORE_CASE), "")
-            .trim()
+                override fun onPartial(text: String) {
+                    showOverlayIfEnabled(
+                        title = "${profileManager.assistantDisplayName()} · Listening",
+                        subtitle = "\"$text\"",
+                        accentHex = "#10B981"
+                    )
+                }
+
+                override fun onResult(spoken: String) {
+                    commandSession = null
+                    executeCommandInBackground(spoken)
+                }
+
+                override fun onFailure(errorCode: Int, reason: String) {
+                    commandSession = null
+                    if (!isActive || state == ListenState.PAUSED_FOR_UI) return
+                    state = ListenState.WAKE_STANDBY
+                    updateNotification("Ready — Say \"Hey ${profileManager.assistantDisplayName()}\"")
+                    showOverlayIfEnabled(
+                        title = "${profileManager.assistantDisplayName()} · Standby",
+                        subtitle = reason,
+                        accentHex = "#F59E0B",
+                        autoDismissMs = 1800L
+                    )
+                    enterWakeStandby(delayMs = 700L)
+                }
+            }
+        )
+        commandSession = session
+        session.start()
     }
 
     private fun onWakeDetectedFromSpeechRecognizer(rawSpoken: String) {
         val cfg = profileManager.load()
-        val remainder = stripWakePhrase(rawSpoken)
+        val assistant = profileManager.assistantDisplayName()
+        val remainder = ReliableSpeechRecognizerHelper.stripWakePhrase(rawSpoken, assistant)
 
         if (cfg.ownerOnlyVoiceLock && voiceVerifier.isEnrolled()) {
-            updateNotification("Owner Voice Check... Boliye 'Yes Boss' (1.4s)")
+            updateNotification("Owner Voice Check... Boliye 'Yes Boss' (1.3s)")
             showOverlayIfEnabled(
                 title = "Owner Voice Check",
                 subtitle = "Verifying your voiceprint...",
                 accentHex = "#F59E0B"
             )
-            profileManager.playCue(SoundCue.WAKE)
             serviceScope.launch {
-                when (val capture = voiceRecorder.recordSample(durationMs = 1400)) {
+                when (val capture = voiceRecorder.recordSample(durationMs = 1300)) {
                     is VoiceCaptureResult.Success -> {
                         val match = voiceVerifier.verify(capture.pcmSamples, cfg.voiceMatchThreshold)
                         val pct = (match.similarity * 100).toInt()
@@ -469,16 +393,15 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
                                 title = "Voice Lock Rejected ($pct%)",
                                 subtitle = "Sirf owner ki awaaz par command chalega.",
                                 accentHex = "#EF4444",
-                                autoDismissMs = 2600L
+                                autoDismissMs = 2400L
                             )
                             speakBackground("Voice match nahi hua. Sirf owner ki awaaz par command chalega.", listenAfter = false)
                         }
                     }
                     is VoiceCaptureResult.Error -> {
-                        profileManager.playCue(SoundCue.ERROR)
                         floatingOverlay.dismiss()
                         state = ListenState.WAKE_STANDBY
-                        enterWakeStandby(delayMs = 700L)
+                        enterWakeStandby(delayMs = 600L)
                     }
                 }
             }
@@ -489,7 +412,6 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun proceedAfterWakeVerified(remainder: String) {
-        profileManager.playCue(SoundCue.WAKE)
         if (remainder.isNotBlank()) {
             executeCommandInBackground(remainder)
         } else {
@@ -498,7 +420,7 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
             updateNotification("$promptLine — Opening Mic...")
             showOverlayIfEnabled(
                 title = "${profileManager.assistantDisplayName()} · $promptLine",
-                subtitle = "Opening microphone for your command...",
+                subtitle = "Mic khul raha hai — command boliye...",
                 accentHex = "#10B981"
             )
             speakBackground(promptLine, listenAfter = true)
@@ -516,7 +438,7 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
 
         // If user asked for a specific online YouTube song, resolve direct watch?v=... URL for auto-play!
         val ytDirectQuery = commandEngine.extractOnlineSongAutoPlayQuery(utterance)
-        if (ytDirectQuery != null && cfg.hybridCloudEnabled && isNetworkAvailable()) {
+        if (ytDirectQuery != null && cfg.hybridCloudEnabled && ReliableSpeechRecognizerHelper.isNetworkAvailable(this)) {
             serviceScope.launch {
                 val directUrl = cloudBridge.resolveYoutubeVideoUrl(cfg.hybridCloudUrl, ytDirectQuery)
                 val result = commandEngine.launchResolvedYouTubeOrSearch(ytDirectQuery, directUrl)
@@ -584,7 +506,7 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
             accentHex = accentHex,
             autoDismissMs = autoDismissMs,
             onDismissTapped = {
-                destroyRecognizer()
+                stopAllMicConsumers()
                 state = ListenState.WAKE_STANDBY
                 enterWakeStandby(delayMs = 500L)
             }
@@ -676,8 +598,7 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
         isRunning = false
         serviceScope.cancel()
         mainHandler.removeCallbacksAndMessages(null)
-        offlineWakeSpotter.stop()
-        destroyRecognizer()
+        stopAllMicConsumers()
         floatingOverlay.dismiss()
         releaseWakeLock()
         cloudBridge.stopPlayback()
@@ -732,23 +653,9 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
         }
 
         fun resolveSystemRecognizerComponent(context: Context): ComponentName? {
-            val pm = context.packageManager
-            val services = pm.queryIntentServices(
-                Intent("android.speech.RecognitionService"),
-                0
-            )
-            val preferred = services.firstOrNull {
-                val pkg = it.serviceInfo.packageName
-                pkg != context.packageName && (
-                    pkg.contains("googlequicksearchbox") ||
-                        pkg.contains("google.android.tts") ||
-                        pkg.contains("google.android.as")
-                    )
-            } ?: services.firstOrNull { it.serviceInfo.packageName != context.packageName }
-
-            return preferred?.let {
-                ComponentName(it.serviceInfo.packageName, it.serviceInfo.name)
-            }
+            return ReliableSpeechRecognizerHelper.resolveProviders(context)
+                .firstOrNull { it.component != null }
+                ?.component
         }
     }
 }

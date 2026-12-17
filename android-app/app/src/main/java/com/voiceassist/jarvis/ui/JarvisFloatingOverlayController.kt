@@ -49,16 +49,18 @@ class JarvisFloatingOverlayController(private val context: Context) {
             if (rootView == null) {
                 attachOverlayView(onDismissTapped)
             }
+            val safeColor = runCatching { Color.parseColor(accentHex) }
+                .getOrDefault(Color.parseColor("#10B981"))
             titleText?.text = title
             subtitleText?.text = subtitle
             statusDot?.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor(accentHex))
+                setColor(safeColor)
             }
             levelBars.forEach { bar ->
                 bar.background = GradientDrawable().apply {
                     cornerRadius = dp(2).toFloat()
-                    setColor(Color.parseColor(accentHex))
+                    setColor(safeColor)
                 }
             }
 
@@ -212,8 +214,19 @@ class JarvisFloatingOverlayController(private val context: Context) {
         container.addView(closeBtn)
 
         outerWrapper.addView(container)
-        rootView = outerWrapper
-        runCatching { windowManager.addView(outerWrapper, params) }
+        val attached = runCatching {
+            windowManager.addView(outerWrapper, params)
+            true
+        }.getOrDefault(false)
+        if (attached) {
+            rootView = outerWrapper
+        } else {
+            rootView = null
+            titleText = null
+            subtitleText = null
+            statusDot = null
+            levelBars.clear()
+        }
     }
 
     private fun dp(value: Int): Int = (value * context.resources.displayMetrics.density).toInt()
