@@ -1,0 +1,247 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile and Jarvis assistant sync preferences.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "assistantName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "greetingPrefix": {
+          "type": "string",
+          "maxLength": 48
+        },
+        "assistantGender": {
+          "type": "string",
+          "enum": ["male", "female"]
+        },
+        "speechLocale": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "assistantName", "assistantGender", "createdAt", "updatedAt"]
+    },
+    "MemoryFact": {
+      "title": "MemoryFact",
+      "description": "A long-term personal fact saved by the user for Jarvis to remember across sessions and devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "fact": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "category": {
+          "type": "string",
+          "enum": ["personal", "family", "vehicle", "work", "preference", "other"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "key", "fact", "category", "createdAt", "updatedAt"]
+    },
+    "ExpenseEntry": {
+      "title": "ExpenseEntry",
+      "description": "A voice-logged personal expense record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "amount": {
+          "type": "number"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["food", "transport", "bills", "shopping", "health", "other"]
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "dateIso": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "amount", "category", "note", "dateIso", "createdAt"]
+    },
+    "HabitEntry": {
+      "title": "HabitEntry",
+      "description": "A daily habit tracked via voice with streak counter.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "streak": {
+          "type": "integer"
+        },
+        "lastCheckedDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "streak", "lastCheckedDate", "createdAt", "updatedAt"]
+    },
+    "ScheduledReminder": {
+      "title": "ScheduledReminder",
+      "description": "An exact-time speaking reminder that triggers voice alerts.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "dueAtMs": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "triggered", "completed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "dueAtMs", "status", "createdAt", "updatedAt"]
+    },
+    "NoteEntry": {
+      "title": "NoteEntry",
+      "description": "A synced voice note, shopping list item, or to-do entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "category": {
+          "type": "string",
+          "enum": ["note", "shopping", "todo"]
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "content", "category", "completed", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private profile and synced Jarvis preferences owned strictly by userId."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryFact" },
+      "description": "Long-term personal memories for Jarvis owned strictly by userId."
+    },
+    "/users/{userId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/ExpenseEntry" },
+      "description": "Voice-logged daily expenses owned strictly by userId."
+    },
+    "/users/{userId}/habits/{habitId}": {
+      "schema": { "$ref": "#/entities/HabitEntry" },
+      "description": "Daily habit tracker items owned strictly by userId."
+    },
+    "/users/{userId}/scheduledReminders/{reminderId}": {
+      "schema": { "$ref": "#/entities/ScheduledReminder" },
+      "description": "Exact-time speaking reminders owned strictly by userId."
+    },
+    "/users/{userId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/NoteEntry" },
+      "description": "Synced notes, shopping list items, and to-dos owned strictly by userId."
+    }
+  }
+}

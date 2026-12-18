@@ -68,6 +68,7 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
     private var wakeProviderRotation = 0
     private var state: ListenState = ListenState.WAKE_STANDBY
     private var isActive = false
+    private val recentBgTurns = mutableListOf<Pair<String, String>>()
 
     override fun onCreate() {
         super.onCreate()
@@ -105,11 +106,11 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
         when (utteranceId) {
             UTT_LISTEN_COMMAND -> {
                 state = ListenState.COMMAND_LISTEN
-                val msg = "Yes Boss, bataiye — Mic OPEN, apna command boliye!"
+                val msg = "Mic OPEN — Aap boliye, main sun raha hoon..."
                 updateNotification(msg)
                 showOverlayIfEnabled(
                     title = "${profileManager.assistantDisplayName()} · Listening",
-                    subtitle = "Mic OPEN — Boliye (Call, Video, Song, Open App...)",
+                    subtitle = "Mic OPEN — Boliye, main sun raha hoon...",
                     accentHex = "#10B981"
                 )
                 // 280ms post-TTS silence buffer so Android speaker echo clears before mic opens
@@ -384,11 +385,16 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
                     is VoiceCaptureResult.Success -> {
                         val match = voiceVerifier.verify(capture.pcmSamples, cfg.voiceMatchThreshold)
                         val pct = (match.similarity * 100).toInt()
-                        if (match.verified) {
+                        if (match.noSpeechDetected) {
+                            floatingOverlay.dismiss()
+                            state = ListenState.WAKE_STANDBY
+                            enterWakeStandby(delayMs = 500L)
+                        } else if (match.verified) {
                             proceedAfterWakeVerified(remainder)
                         } else {
                             profileManager.playCue(SoundCue.ERROR)
-                            updateNotification("Voice Lock Rejected ($pct%) — Sirf owner ki awaaz allow hai.")
+                            val detail = if (match.reason.isNotBlank()) " · ${match.reason}" else ""
+                            updateNotification("Voice Lock Rejected ($pct%$detail) — Sirf owner ki awaaz allow hai.")
                             showOverlayIfEnabled(
                                 title = "Voice Lock Rejected ($pct%)",
                                 subtitle = "Sirf owner ki awaaz par command chalega.",
@@ -428,44 +434,38 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun executeCommandInBackground(utterance: String) {
-        updateNotification("Executing: \"$utterance\"")
+        updateNotification("Understanding: \"$utterance\"")
         showOverlayIfEnabled(
-            title = "${profileManager.assistantDisplayName()} · Working",
+            title = "${profileManager.assistantDisplayName()} · AI Brain",
             subtitle = "\"$utterance\"",
-            accentHex = "#10B981"
+            accentHex = "#38BDF8"
         )
         val cfg = profileManager.load()
+        val isOnline = ReliableSpeechRecognizerHelper.isNetworkAvailable(this)
 
-        // If user asked for a specific online YouTube song, resolve direct watch?v=... URL for auto-play!
-        val ytDirectQuery = commandEngine.extractOnlineSongAutoPlayQuery(utterance)
-        if (ytDirectQuery != null && cfg.hybridCloudEnabled && ReliableSpeechRecognizerHelper.isNetworkAvailable(this)) {
+        if (cfg.hybridCloudEnabled && isOnline && !commandEngine.isInstantLocalOnlyCommand(utterance)) {
             serviceScope.launch {
-                val directUrl = cloudBridge.resolveYoutubeVideoUrl(cfg.hybridCloudUrl, ytDirectQuery)
-                val result = commandEngine.launchResolvedYouTubeOrSearch(ytDirectQuery, directUrl)
-                finishCommandOutput(result)
-            }
-            return
-        }
-
-        if (cfg.hybridCloudEnabled && commandEngine.isLiveWebOrWeatherQuery(utterance)) {
-            serviceScope.launch {
-                val live = cloudBridge.searchLive(
+                val snapshot = commandEngine.buildDeviceSnapshot()
+                val plan = cloudBridge.understandWithAi(
                     baseUrl = cfg.hybridCloudUrl,
-                    query = utterance,
+                    utterance = utterance,
                     assistantName = profileManager.assistantDisplayName(),
-                    locale = cfg.speechLocaleTag
+                    greetingPrefix = cfg.greetingPrefix,
+                    gender = cfg.gender,
+                    locale = cfg.speechLocaleTag,
+                    recentTurns = recentBgTurns.takeLast(8),
+                    deviceSnapshot = snapshot
                 )
-                if (live != null) {
-                    val reply = profileManager.formatReply(live.spokenReply)
-                    profileManager.playCue(SoundCue.CONFIRM)
-                    updateNotification(reply)
-                    showOverlayIfEnabled(
-                        title = "${profileManager.assistantDisplayName()} · Live Search",
-                        subtitle = reply,
-                        accentHex = "#10B981",
-                        autoDismissMs = 3500L
-                    )
-                    speakBackground(reply, listenAfter = false)
+                if (plan != null) {
+                    val ytQuery = commandEngine.extractYoutubeQueryFromAiPlan(plan)
+                    val directYtUrl = if (ytQuery != null) {
+                        cloudBridge.resolveYoutubeVideoUrl(cfg.hybridCloudUrl, ytQuery)
+                    } else {
+                        null
+                    }
+                    val result = commandEngine.executeAiPlan(plan, directYtUrl)
+                    recordBgTurn(utterance, result.spokenText)
+                    finishCommandOutput(result)
                 } else {
                     runLocalBackgroundCommand(utterance)
                 }
@@ -478,10 +478,50 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
 
     private fun runLocalBackgroundCommand(utterance: String) {
         val result = commandEngine.execute(utterance)
+        recordBgTurn(utterance, result.spokenText)
         finishCommandOutput(result)
     }
 
+    private fun recordBgTurn(utterance: String, reply: String) {
+        if (utterance.isBlank() || reply.isBlank()) return
+        recentBgTurns.add(utterance to reply)
+        if (recentBgTurns.size > 8) {
+            recentBgTurns.removeAt(0)
+        }
+    }
+
     private fun finishCommandOutput(result: com.voiceassist.jarvis.engine.JarvisActionOutput) {
+        if (result.requestsCameraVision) {
+            profileManager.playCue(SoundCue.CONFIRM)
+            val openVision = Intent(this, SetupActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                putExtra(EXTRA_AUTO_CAMERA_VISION_PROMPT, result.visionPrompt.ifBlank { "Is photo mein kya hai?" })
+            }
+            runCatching { startActivity(openVision) }
+            speakBackground(result.spokenText, listenAfter = false)
+            return
+        }
+
+        if (result.requestsTranslationText.isNotBlank()) {
+            val cfg = profileManager.load()
+            val targetLang = result.requestsTranslationTargetLang.ifBlank { "English" }
+            serviceScope.launch {
+                val translated = cloudBridge.translateLive(cfg.hybridCloudUrl, result.requestsTranslationText, targetLang)
+                val spoken = translated?.translatedText?.ifBlank { null }
+                    ?: profileManager.formatReply("Live translation abhi available nahi hai.")
+                profileManager.playCue(SoundCue.CONFIRM)
+                updateNotification("Translated ($targetLang): $spoken")
+                showOverlayIfEnabled(
+                    title = "Translator · $targetLang",
+                    subtitle = spoken,
+                    accentHex = "#10B981",
+                    autoDismissMs = 3600L
+                )
+                speakBackground(spoken, listenAfter = false)
+            }
+            return
+        }
+
         profileManager.playCue(if (result.success) SoundCue.CONFIRM else SoundCue.ERROR)
         updateNotification("${result.statusBadge}: ${result.spokenText}")
         showOverlayIfEnabled(
@@ -618,6 +658,7 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_RESUME_AFTER_UI = "com.voiceassist.jarvis.ACTION_RESUME_AFTER_UI"
         const val ACTION_TRIGGER_LISTEN_NOW = "com.voiceassist.jarvis.ACTION_TRIGGER_LISTEN_NOW"
         const val EXTRA_WAKE_UTTERANCE = "extra_wake_utterance"
+        const val EXTRA_AUTO_CAMERA_VISION_PROMPT = "extra_auto_camera_vision_prompt"
 
         private const val UTT_NORMAL = "jarvis_bg_normal"
         private const val UTT_LISTEN_COMMAND = "jarvis_bg_listen_cmd"

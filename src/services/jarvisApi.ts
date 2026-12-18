@@ -4,6 +4,7 @@ import type {
   MediaActionType,
   VoiceCommand,
 } from '../engine/types';
+import { normalizeAiBrainPlan, type AiBrainPlan } from '../engine/aiBrain';
 
 export interface JarvisApiResponse {
   command: VoiceCommand;
@@ -321,3 +322,114 @@ export async function searchLiveWithJarvis(params: {
     sources: Array.isArray(payload.sources) ? payload.sources : [],
   };
 }
+
+export async function understandWithJarvisAi(params: {
+  utterance: string;
+  assistantName: string;
+  greetingPrefix: string;
+  greetingMode: string;
+  gender: 'male' | 'female';
+  locale: string;
+  recentTurns: { utterance: string; reply: string }[];
+  deviceSnapshot: Record<string, unknown>;
+}): Promise<AiBrainPlan> {
+  const response = await fetch('/api/assistant/understand', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      utterance: params.utterance,
+      assistantName: params.assistantName,
+      greetingPrefix: params.greetingPrefix,
+      greetingMode: params.greetingMode,
+      gender: params.gender,
+      locale: params.locale,
+      recentTurns: params.recentTurns.slice(-8),
+      deviceSnapshot: params.deviceSnapshot,
+    }),
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    plan?: unknown;
+    error?: string;
+  };
+
+  if (!response.ok || !payload.ok || !payload.plan) {
+    throw new Error(payload.error || `AI Brain request failed (${response.status}).`);
+  }
+
+  return normalizeAiBrainPlan(payload.plan);
+}
+
+export interface VisionAnalysisResponse {
+  answer: string;
+  statusBadge: string;
+}
+
+export async function analyzeImageWithJarvisVision(params: {
+  imageBase64: string;
+  mimeType: string;
+  prompt?: string;
+  assistantName: string;
+  locale: string;
+}): Promise<VisionAnalysisResponse> {
+  const response = await fetch('/api/assistant/vision', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const payload = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    answer?: string;
+    statusBadge?: string;
+    error?: string;
+  };
+  if (!response.ok || !payload.ok || !payload.answer) {
+    throw new Error(payload.error || `Vision request failed (${response.status}).`);
+  }
+  return {
+    answer: payload.answer.trim(),
+    statusBadge: payload.statusBadge || 'AI · Vision',
+  };
+}
+
+export interface TranslationResponse {
+  translatedText: string;
+  pronunciationHint: string;
+  detectedSourceLang: string;
+  targetLanguage: string;
+  targetLocaleTag: string;
+}
+
+export async function translateWithJarvis(params: {
+  text: string;
+  targetLanguage: string;
+  sourceLanguage?: string;
+}): Promise<TranslationResponse> {
+  const response = await fetch('/api/assistant/translate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const payload = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    translatedText?: string;
+    pronunciationHint?: string;
+    detectedSourceLang?: string;
+    targetLanguage?: string;
+    targetLocaleTag?: string;
+    error?: string;
+  };
+  if (!response.ok || !payload.ok || !payload.translatedText) {
+    throw new Error(payload.error || `Translation failed (${response.status}).`);
+  }
+  return {
+    translatedText: payload.translatedText.trim(),
+    pronunciationHint: (payload.pronunciationHint ?? '').trim(),
+    detectedSourceLang: payload.detectedSourceLang || 'Auto',
+    targetLanguage: payload.targetLanguage || params.targetLanguage,
+    targetLocaleTag: payload.targetLocaleTag || 'en-US',
+  };
+}
+
+

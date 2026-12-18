@@ -30,6 +30,7 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 
     <!-- Required on Android 11+ (API 30+) for SpeechRecognizer, TTS, WhatsApp, YouTube, Camera, and app launching -->
     <queries>
@@ -164,6 +165,15 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".voice.JarvisReminderReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.voiceassist.jarvis.ACTION_SPEAKING_REMINDER" />
             </intent-filter>
         </receiver>
 

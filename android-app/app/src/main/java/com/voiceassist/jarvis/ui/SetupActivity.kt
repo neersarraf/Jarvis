@@ -2,8 +2,12 @@ package com.voiceassist.jarvis.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -13,6 +17,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Base64
+import java.io.ByteArrayOutputStream
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -158,6 +164,18 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var latestAvailableManifest: ReleaseManifest? = null
     private var lastUpdateCheckMs: Long = 0L
 
+    private var pendingVisionPrompt: String = "Is photo mein kya hai? Clearly samjhao."
+
+    private val cameraVisionLauncher =
+        registerForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap: Bitmap? ->
+            if (bitmap == null) {
+                replyBadgeText.text = "CAMERA VISION"
+                replyBodyText.text = "Photo capture cancel ho gaya."
+                return@registerForActivityResult
+            }
+            analyzeCapturedBitmapWithVision(bitmap, pendingVisionPrompt)
+        }
+
     private val speechActivityFallback =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             isListening = false
@@ -206,6 +224,16 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun handleIncomingWakeIntent(launchIntent: Intent?) {
         val intent = launchIntent ?: return
+        val visionPrompt = intent.getStringExtra(JarvisWakeForegroundService.EXTRA_AUTO_CAMERA_VISION_PROMPT)
+        if (!visionPrompt.isNullOrBlank()) {
+            intent.removeExtra(JarvisWakeForegroundService.EXTRA_AUTO_CAMERA_VISION_PROMPT)
+            mainHandler.postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    launchCameraVision(visionPrompt)
+                }
+            }, 350L)
+            return
+        }
         val wakeUtterance = intent.getStringExtra(JarvisWakeForegroundService.EXTRA_WAKE_UTTERANCE)
         if (!wakeUtterance.isNullOrBlank()) {
             intent.removeExtra(JarvisWakeForegroundService.EXTRA_WAKE_UTTERANCE)
@@ -604,6 +632,16 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         )
         quickCard.addView(
             makeTwoColumnRow(
+                makeSmallButton("Camera Vision (AI)", "#0D9488") {
+                    launchCameraVision("Is photo mein kya hai? Clearly samjhao.")
+                },
+                makeSmallButton("Vault Backup", "#4338CA") {
+                    showVaultBackupDialog()
+                }
+            )
+        )
+        quickCard.addView(
+            makeTwoColumnRow(
                 makeSmallButton("Selfie Lo", "#1E293B") { executeCommand("Selfie lo") },
                 makeSmallButton("Phone Health", "#1E293B") { executeCommand("Phone health batao") }
             )
@@ -833,7 +871,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         personaCard.addView(thresholdSeekBar)
 
         hybridCloudSwitch = SwitchCompat(this).apply {
-            text = "Hybrid Cloud AI + HD Human Voice (Online Search & Neural WAV, auto offline fallback)"
+            text = "Online AI Brain (Natural Hinglish Understanding, Live Search & HD Voice — auto offline fallback)"
             setTextColor(Color.WHITE)
             isChecked = current.hybridCloudEnabled
             layoutParams = marginTop(10)
@@ -1156,7 +1194,16 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     val cfg = profileManager.load()
                     val result = voiceVerifier.verify(capture.pcmSamples, cfg.voiceMatchThreshold)
                     val pct = (result.similarity * 100).toInt()
-                    if (result.verified) {
+                    if (result.noSpeechDetected) {
+                        profileManager.playCue(SoundCue.ERROR)
+                        val msg = "Koi clear awaaz nahi suni (0%). Mic ke paas clear boliye."
+                        updateMicButtonState(false, msg)
+                        replyBadgeText.text = "NO VOICE (0%)"
+                        replyBodyText.text = msg
+                        if (wakeWordModeEnabled) {
+                            mainHandler.postDelayed({ startWakeWordStandby() }, 650L)
+                        }
+                    } else if (result.verified) {
                         val ack = cfg.greetingPrefix.ifBlank { "Yes Boss" }
                         val line = "$ack, bataiye"
                         updateMicButtonState(true, "Owner verified ($pct%) — $line (Mic opening...)")
@@ -1166,7 +1213,8 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         speakLocalTts(line, autoListenAfter = true)
                     } else {
                         profileManager.playCue(SoundCue.ERROR)
-                        val rejectMsg = "Sorry, voice match nahi hua ($pct%). Sirf owner ki awaaz se command chalega."
+                        val detail = if (result.reason.isNotBlank()) " (${result.reason})" else ""
+                        val rejectMsg = "Sorry, voice match nahi hua ($pct%$detail). Sirf owner ki awaaz se command chalega."
                         updateMicButtonState(false, rejectMsg)
                         replyBadgeText.text = "VOICE LOCKED ($pct%)"
                         replyBodyText.text = rejectMsg
@@ -1320,54 +1368,35 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun executeCommand(utterance: String) {
         val cfg = profileManager.load()
-        val autoPlaySongQuery = if (cfg.hybridCloudEnabled) {
-            commandEngine.extractOnlineSongAutoPlayQuery(utterance)
-        } else {
-            null
-        }
-        if (autoPlaySongQuery != null) {
-            replyBadgeText.text = "YOUTUBE AUTO-PLAY..."
-            replyBodyText.text = "\"$autoPlaySongQuery\" YouTube par dhoondh kar play kar raha hoon..."
-            uiScope.launch {
-                val directUrl = cloudBridge.resolveYoutubeVideoUrl(
-                    baseUrl = cfg.hybridCloudUrl,
-                    query = autoPlaySongQuery
-                )
-                val result = commandEngine.launchResolvedYouTubeOrSearch(autoPlaySongQuery, directUrl)
-                profileManager.playCue(if (result.success) SoundCue.CONFIRM else SoundCue.ERROR)
-                replyBadgeText.text = result.statusBadge.uppercase()
-                replyBodyText.text = result.spokenText
-                lastSpokenReply = result.spokenText
-                renderQuickReplies(result.quickReplies)
-                speak(result.spokenText, autoListenAfter = result.autoListenFollowUp)
-                recentHistory.add(0, utterance to result.spokenText)
-                if (recentHistory.size > 5) recentHistory.removeAt(recentHistory.lastIndex)
-                renderHistory()
-            }
-            return
-        }
+        val isOnline = ReliableSpeechRecognizerHelper.isNetworkAvailable(this)
 
-        if (cfg.hybridCloudEnabled && commandEngine.isLiveWebOrWeatherQuery(utterance)) {
-            replyBadgeText.text = "SEARCHING GOOGLE..."
-            replyBodyText.text = "Live weather / Google Search se taza jaankari laa raha hoon..."
+        // When ONLINE: Use the Real Online AI Brain to understand natural conversational Hinglish/English,
+        // indirect intent ("bahut andhera hai" -> torch), multi-step commands, and live Google Search!
+        // When OFFLINE or for instant local commands (wake-only / SIM prompt / stop video / custom rule): run 100% offline engine instantly.
+        if (cfg.hybridCloudEnabled && isOnline && !commandEngine.isInstantLocalOnlyCommand(utterance)) {
+            replyBadgeText.text = "AI BRAIN THINKING..."
+            replyBodyText.text = "\"$utterance\" samajh kar action le raha hoon..."
             uiScope.launch {
-                val live = cloudBridge.searchLive(
+                val snapshot = commandEngine.buildDeviceSnapshot()
+                val plan = cloudBridge.understandWithAi(
                     baseUrl = cfg.hybridCloudUrl,
-                    query = utterance,
+                    utterance = utterance,
                     assistantName = profileManager.assistantDisplayName(),
-                    locale = cfg.speechLocaleTag
+                    greetingPrefix = cfg.greetingPrefix,
+                    gender = cfg.gender,
+                    locale = cfg.speechLocaleTag,
+                    recentTurns = recentHistory.reversed().takeLast(8),
+                    deviceSnapshot = snapshot
                 )
-                if (live != null) {
-                    val formatted = profileManager.formatReply(live.spokenReply)
-                    profileManager.playCue(SoundCue.CONFIRM)
-                    replyBadgeText.text = "LIVE SEARCH (${live.sources.size} SOURCES)"
-                    replyBodyText.text = formatted
-                    lastSpokenReply = formatted
-                    renderQuickReplies(emptyList())
-                    speak(formatted, autoListenAfter = false)
-                    recentHistory.add(0, utterance to formatted)
-                    if (recentHistory.size > 5) recentHistory.removeAt(recentHistory.lastIndex)
-                    renderHistory()
+                if (plan != null) {
+                    val ytQuery = commandEngine.extractYoutubeQueryFromAiPlan(plan)
+                    val directYtUrl = if (ytQuery != null) {
+                        cloudBridge.resolveYoutubeVideoUrl(cfg.hybridCloudUrl, ytQuery)
+                    } else {
+                        null
+                    }
+                    val result = commandEngine.executeAiPlan(plan, directYtUrl)
+                    handleActionOutputUi(utterance, result, plan.sources.size)
                 } else {
                     executeOfflineFallback(utterance)
                 }
@@ -1380,17 +1409,153 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun executeOfflineFallback(utterance: String) {
         val result = commandEngine.execute(utterance)
+        handleActionOutputUi(utterance, result, sourcesCount = 0)
+    }
+
+    private fun handleActionOutputUi(
+        utterance: String,
+        result: com.voiceassist.jarvis.engine.JarvisActionOutput,
+        sourcesCount: Int
+    ) {
+        if (result.requestsCameraVision) {
+            replyBadgeText.text = "AI · CAMERA VISION"
+            replyBodyText.text = result.spokenText
+            speak(result.spokenText, autoListenAfter = false)
+            launchCameraVision(result.visionPrompt)
+            return
+        }
+        if (result.requestsTranslationText.isNotBlank()) {
+            performLiveTranslation(result.requestsTranslationText, result.requestsTranslationTargetLang)
+            return
+        }
+
         profileManager.playCue(if (result.success) SoundCue.CONFIRM else SoundCue.ERROR)
-        replyBadgeText.text = result.statusBadge.uppercase()
+        val badge = if (sourcesCount > 0) {
+            "${result.statusBadge.uppercase()} ($sourcesCount SOURCES)"
+        } else {
+            result.statusBadge.uppercase()
+        }
+        replyBadgeText.text = badge
         replyBodyText.text = result.spokenText
         lastSpokenReply = result.spokenText
         renderQuickReplies(result.quickReplies)
         speak(result.spokenText, autoListenAfter = result.autoListenFollowUp)
 
         recentHistory.add(0, utterance to result.spokenText)
-        if (recentHistory.size > 5) recentHistory.removeAt(recentHistory.lastIndex)
+        if (recentHistory.size > 8) recentHistory.removeAt(recentHistory.lastIndex)
         renderHistory()
         refreshInboxBanner()
+    }
+
+    private fun launchCameraVision(prompt: String) {
+        pendingVisionPrompt = prompt.ifBlank { "Is photo mein kya hai? Clearly samjhao." }
+        if (!hasPerm(Manifest.permission.CAMERA)) {
+            Toast.makeText(this, "Camera Vision ke liye Camera permission allow karein.", Toast.LENGTH_LONG).show()
+            requestCorePermissions()
+            return
+        }
+        stopForegroundMicConsumers()
+        runCatching {
+            cameraVisionLauncher.launch(null)
+        }.onFailure {
+            Toast.makeText(this, "Camera open nahi ho paya.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun analyzeCapturedBitmapWithVision(bitmap: Bitmap, prompt: String) {
+        val cfg = profileManager.load()
+        replyBadgeText.text = "AI VISION ANALYZING..."
+        replyBodyText.text = "Photo dekh kar samajh raha hoon..."
+        uiScope.launch {
+            val stream = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 82, stream)
+            val base64 = Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
+            val answer = cloudBridge.analyzePhotoWithVision(
+                baseUrl = cfg.hybridCloudUrl,
+                imageBase64 = base64,
+                mimeType = "image/jpeg",
+                prompt = prompt,
+                assistantName = profileManager.assistantDisplayName(),
+                locale = cfg.speechLocaleTag
+            )
+            val finalReply = answer ?: profileManager.formatReply("Online AI Vision abhi reachable nahi hai. Internet check karke dobara try karein.")
+            replyBadgeText.text = "AI · CAMERA VISION"
+            replyBodyText.text = finalReply
+            lastSpokenReply = finalReply
+            speak(finalReply, autoListenAfter = false)
+            recentHistory.add(0, "Camera Vision: $prompt" to finalReply)
+            if (recentHistory.size > 8) recentHistory.removeAt(recentHistory.lastIndex)
+            renderHistory()
+        }
+    }
+
+    private fun performLiveTranslation(text: String, targetLanguage: String) {
+        val cfg = profileManager.load()
+        val lang = targetLanguage.ifBlank { "English" }
+        replyBadgeText.text = "TRANSLATING -> ${lang.uppercase()}"
+        replyBodyText.text = "\"$text\" ko $lang me translate kar raha hoon..."
+        uiScope.launch {
+            val res = cloudBridge.translateLive(cfg.hybridCloudUrl, text, lang)
+            if (res != null && res.translatedText.isNotBlank()) {
+                val hint = if (res.pronunciationHint.isNotBlank()) "\n(${res.pronunciationHint})" else ""
+                val display = "${res.translatedText}$hint"
+                replyBadgeText.text = "TRANSLATED · ${lang.uppercase()}"
+                replyBodyText.text = display
+                lastSpokenReply = res.translatedText
+                speak(res.translatedText, autoListenAfter = false)
+                recentHistory.add(0, "Translate ($lang): $text" to res.translatedText)
+                if (recentHistory.size > 8) recentHistory.removeAt(recentHistory.lastIndex)
+                renderHistory()
+            } else {
+                val err = profileManager.formatReply("Live translator ke liye internet connection zaroori hai.")
+                replyBadgeText.text = "TRANSLATOR OFFLINE"
+                replyBodyText.text = err
+                speak(err, autoListenAfter = false)
+            }
+        }
+    }
+
+    private fun showVaultBackupDialog() {
+        val memoriesCount = commandEngine.vault.listMemories().size
+        val expensesSummary = commandEngine.vault.summarizeExpenses("month")
+        val habitsSummary = commandEngine.vault.habitStatusSummary()
+        val remindersCount = commandEngine.vault.listScheduledReminders().count { !it.triggered }
+
+        AlertDialog.Builder(this)
+            .setTitle("Personal Vault & Cloud Backup")
+            .setMessage(
+                "Memories: $memoriesCount saved\n" +
+                    "Pending Speaking Reminders: $remindersCount\n\n" +
+                    "$expensesSummary\n\n" +
+                    "$habitsSummary"
+            )
+            .setPositiveButton("Copy Backup JSON") { _, _ ->
+                val json = commandEngine.vault.exportVaultJson()
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("Jarvis Vault Backup", json))
+                Toast.makeText(this, "Full Vault Backup JSON clipboard me copy ho gaya!", Toast.LENGTH_LONG).show()
+            }
+            .setNeutralButton("Restore JSON") { _, _ ->
+                val input = EditText(this).apply {
+                    hint = "Paste Jarvis Vault Backup JSON here"
+                    minLines = 3
+                }
+                AlertDialog.Builder(this)
+                    .setTitle("Restore Vault Backup")
+                    .setView(input)
+                    .setPositiveButton("Restore") { _, _ ->
+                        val ok = commandEngine.vault.importVaultJson(input.text.toString().trim())
+                        Toast.makeText(
+                            this,
+                            if (ok) "Backup safely restore ho gaya!" else "Invalid backup JSON.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun renderQuickReplies(replies: List<String>) {
@@ -1460,10 +1625,17 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
                 is VoiceCaptureResult.Success -> {
                     val count = voiceVerifier.enrollSample(res.pcmSamples)
+                    if (count < 0) {
+                        profileManager.playCue(SoundCue.ERROR)
+                        enrollmentStatusText.text = "NO VOICE (0%): Clear human awaaz nahi mili — silence/noise reject kar diya. Dobara clear 'Hey Jarvis' boliye."
+                        enrollmentStatusText.setTextColor(Color.parseColor("#F87171"))
+                        Toast.makeText(this@SetupActivity, "Clear human voice detect nahi hui. Mic ke paas boliye.", Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
                     profileManager.playCue(SoundCue.CONFIRM)
                     refreshEnrollmentUi()
                     if (count >= SpeakerVoiceVerifier.REQUIRED_SAMPLES) {
-                        val msg = profileManager.formatReply("Aapki awaaz 3 samples ke saath save ho gayi hai. Ab direct Hey Jarvis boliye, bina button dabaye mic khulega.")
+                        val msg = profileManager.formatReply("Aapki awaaz 3 biometric samples ke saath save ho gayi hai. Ab direct Hey Jarvis boliye, sirf aapki awaaz par mic khulega.")
                         speak(msg)
                     } else {
                         Toast.makeText(this@SetupActivity, "Sample $count/3 saved! Next sample record karein.", Toast.LENGTH_SHORT).show()
@@ -1492,7 +1664,9 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             enrollmentProgressBar.visibility = View.GONE
             when (res) {
                 is VoiceCaptureResult.Error -> {
+                    profileManager.playCue(SoundCue.ERROR)
                     enrollmentStatusText.text = res.message
+                    enrollmentStatusText.setTextColor(Color.parseColor("#F87171"))
                 }
 
                 is VoiceCaptureResult.Success -> {
@@ -1500,13 +1674,21 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     val thresholdPct = (threshold * 100).toInt()
                     val match = voiceVerifier.verify(res.pcmSamples, threshold)
                     val pct = (match.similarity * 100).toInt()
-                    if (match.verified) {
+                    if (match.noSpeechDetected) {
+                        profileManager.playCue(SoundCue.ERROR)
+                        enrollmentStatusText.text = "NO SPEECH DETECTED (0%) — Koi clear awaaz nahi suni. Phone ke paas boliye."
+                        enrollmentStatusText.setTextColor(Color.parseColor("#F87171"))
+                        speak("Koi clear awaaz nahi suni, zero percent.")
+                    } else if (match.verified) {
                         profileManager.playCue(SoundCue.CONFIRM)
                         enrollmentStatusText.text = "MATCHED! Owner Voice Verified ($pct% >= $thresholdPct%)"
+                        enrollmentStatusText.setTextColor(Color.parseColor("#4ADE80"))
                         speak(profileManager.formatReply("Aapki awaaz match ho gayi hai, $pct percent score."))
                     } else {
                         profileManager.playCue(SoundCue.ERROR)
-                        enrollmentStatusText.text = "REJECTED! Voice mismatch ($pct% < $thresholdPct%)"
+                        val reasonPart = if (match.reason.isNotBlank()) " · ${match.reason}" else ""
+                        enrollmentStatusText.text = "REJECTED! Voice mismatch ($pct% < $thresholdPct%$reasonPart)"
+                        enrollmentStatusText.setTextColor(Color.parseColor("#F87171"))
                         speak("Voice match nahi hua, $pct percent.")
                     }
                 }

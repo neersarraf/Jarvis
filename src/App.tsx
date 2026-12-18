@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Code2, Download, Lock, ShieldCheck, Smartphone } from 'lucide-react';
+import { Cloud, Code2, Download, Lock, ShieldCheck, Smartphone, Sparkles } from 'lucide-react';
+import type { User } from 'firebase/auth';
 import { buildAndroidProjectFiles } from './data/androidProjectFiles';
 import { dispatchVoiceCommand, resolveContact } from './engine/commandDispatcher';
 import { parseVoiceCommand } from './engine/commandParser';
@@ -100,16 +101,49 @@ import {
   tryHandleNaturalVoiceTool,
 } from './engine/naturalVoiceTools';
 import {
-  converseWithJarvis,
   searchLiveWithJarvis,
   synthesizeRealisticSpeech,
+  translateWithJarvis,
+  understandWithJarvisAi,
   type GroundedSearchSource,
 } from './services/jarvisApi';
+import {
+  computeReminderDueAtMs,
+  formatExpenseSummary,
+  inferExpenseCategory,
+  inferMemoryCategory,
+  matchOfflineVaultCommand,
+  todayIsoDate,
+  type ExpenseCategory,
+  type ExpenseEntry,
+  type HabitEntry,
+  type MemoryCategory,
+  type MemoryFact,
+  type PendingMessageDraft,
+  type ScheduledReminder,
+} from './engine/personalVault';
+import {
+  deleteExpenseFromCloud,
+  deleteHabitFromCloud,
+  deleteMemoryFromCloud,
+  deleteScheduledReminderFromCloud,
+  pushLocalVaultToCloud,
+  saveExpenseToCloud,
+  saveHabitToCloud,
+  saveMemoryToCloud,
+  saveScheduledReminderToCloud,
+  signInWithGoogle,
+  signOutJarvis,
+  subscribeAuthState,
+  subscribeUserVault,
+  upsertUserProfile,
+} from './services/cloudSyncService';
 import { captureMicrophoneVoiceVector, playAssistantChime } from './services/soundEffects';
 import { buildZipArchive } from './utils/zipBuilder';
 import { KotlinSourceExplorer } from './components/KotlinSourceExplorer';
 import { LockMatrixView } from './components/LockMatrixView';
 import { PermissionsGuideView } from './components/PermissionsGuideView';
+import { SuperAssistantSuite } from './components/SuperAssistantSuite';
 import type { PhoneScreenState } from './components/PhoneEmulator';
 import {
   SimulatorWorkspace,
@@ -117,7 +151,7 @@ import {
   type SpeechLocale,
 } from './components/SimulatorWorkspace';
 
-type WorkspaceView = 'simulator' | 'source' | 'matrix' | 'permissions';
+type WorkspaceView = 'simulator' | 'suite' | 'source' | 'matrix' | 'permissions';
 
 const STORAGE_KEYS = {
   contacts: 'voiceassist_contacts_v2',
@@ -136,6 +170,10 @@ const STORAGE_KEYS = {
   notes: 'voiceassist_notes_v1',
   calendarEvents: 'voiceassist_calendar_v1',
   routines: 'voiceassist_routines_v1',
+  memories: 'voiceassist_memories_v1',
+  expenses: 'voiceassist_expenses_v1',
+  habits: 'voiceassist_habits_v1',
+  scheduledReminders: 'voiceassist_scheduled_reminders_v1',
 };
 
 interface BrowserSpeechRecognition {
@@ -225,6 +263,29 @@ export default function App() {
   const [routines, setRoutines] = useState<SmartRoutine[]>(() =>
     loadFromStorage<SmartRoutine[]>(STORAGE_KEYS.routines, SEED_SMART_ROUTINES)
   );
+  const [memories, setMemories] = useState<MemoryFact[]>(() =>
+    loadFromStorage<MemoryFact[]>(STORAGE_KEYS.memories, [])
+  );
+  const [expenses, setExpenses] = useState<ExpenseEntry[]>(() =>
+    loadFromStorage<ExpenseEntry[]>(STORAGE_KEYS.expenses, [])
+  );
+  const [habits, setHabits] = useState<HabitEntry[]>(() =>
+    loadFromStorage<HabitEntry[]>(STORAGE_KEYS.habits, [])
+  );
+  const [scheduledReminders, setScheduledReminders] = useState<ScheduledReminder[]>(() =>
+    loadFromStorage<ScheduledReminder[]>(STORAGE_KEYS.scheduledReminders, [])
+  );
+  const [pendingDraft, setPendingDraft] = useState<PendingMessageDraft | null>(null);
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [suiteInitialTab, setSuiteInitialTab] = useState<
+    'vision' | 'translator' | 'memory' | 'tracker' | 'reminders'
+  >('vision');
+  const [suiteVisionPrompt, setSuiteVisionPrompt] = useState('');
+  const [suiteTranslateText, setSuiteTranslateText] = useState('');
+  const [suiteTranslateLang, setSuiteTranslateLang] = useState('English');
+
   const [pendingPrompt, setPendingPrompt] = useState<PendingJarvisPrompt>(null);
   const [wakeWordEnabled, setWakeWordEnabled] = useState(false);
   const [updatePhase, setUpdatePhase] = useState<UpdateInstallPhase>('idle');
@@ -296,6 +357,13 @@ export default function App() {
       window.localStorage.setItem(STORAGE_KEYS.notes, JSON.stringify(notes));
       window.localStorage.setItem(STORAGE_KEYS.calendarEvents, JSON.stringify(calendarEvents));
       window.localStorage.setItem(STORAGE_KEYS.routines, JSON.stringify(routines));
+      window.localStorage.setItem(STORAGE_KEYS.memories, JSON.stringify(memories));
+      window.localStorage.setItem(STORAGE_KEYS.expenses, JSON.stringify(expenses));
+      window.localStorage.setItem(STORAGE_KEYS.habits, JSON.stringify(habits));
+      window.localStorage.setItem(
+        STORAGE_KEYS.scheduledReminders,
+        JSON.stringify(scheduledReminders)
+      );
     } catch {
       // Ignore storage quota issues
     }
@@ -316,7 +384,51 @@ export default function App() {
     notes,
     calendarEvents,
     routines,
+    memories,
+    expenses,
+    habits,
+    scheduledReminders,
   ]);
+
+  // Firebase Auth & Real-Time Firestore Vault Sync
+  useEffect(() => {
+    const unsubAuth = subscribeAuthState((user) => {
+      setCloudUser(user);
+      setCloudError(null);
+    });
+    return () => unsubAuth();
+  }, []);
+
+  useEffect(() => {
+    if (!cloudUser) return;
+    void upsertUserProfile(cloudUser.uid, {
+      displayName: cloudUser.displayName ?? cloudUser.email ?? 'Jarvis User',
+      assistantName: voiceProfile.assistantName,
+      greetingPrefix: voiceProfile.greetingPrefix,
+      assistantGender: voiceProfile.assistantGender,
+      speechLocale,
+    }).catch((err) => {
+      setCloudError(err instanceof Error ? err.message : 'Profile sync failed.');
+    });
+
+    const unsubVault = subscribeUserVault(cloudUser.uid, {
+      onMemories: (cloudItems) => {
+        if (cloudItems.length > 0) setMemories(cloudItems);
+      },
+      onExpenses: (cloudItems) => {
+        if (cloudItems.length > 0) setExpenses(cloudItems);
+      },
+      onHabits: (cloudItems) => {
+        if (cloudItems.length > 0) setHabits(cloudItems);
+      },
+      onReminders: (cloudItems) => {
+        if (cloudItems.length > 0) setScheduledReminders(cloudItems);
+      },
+      onSyncError: (msg) => setCloudError(msg),
+    });
+
+    return () => unsubVault();
+  }, [cloudUser, speechLocale, voiceProfile.assistantGender, voiceProfile.assistantName, voiceProfile.greetingPrefix]);
 
   useEffect(() => {
     return () => {
@@ -498,6 +610,279 @@ export default function App() {
     }, 1000);
     return () => window.clearInterval(intervalId);
   }, [hasRunningTimers, speakFeedback, voiceProfile.soundTheme, voiceProfile.speechVolume]);
+
+  // Exact-Time Speaking Reminders live 1-second scheduler (speaks aloud when dueAtMs hits!)
+  const hasPendingSpeakingReminders = scheduledReminders.some((r) => r.status === 'pending');
+  useEffect(() => {
+    if (!hasPendingSpeakingReminders) return;
+    const intervalId = window.setInterval(() => {
+      const now = Date.now();
+      const dueList = scheduledReminders.filter((r) => r.status === 'pending' && r.dueAtMs <= now);
+      if (dueList.length === 0) return;
+
+      const dueIds = new Set(dueList.map((r) => r.id));
+      const updatedAt = new Date().toISOString();
+      setScheduledReminders((prev) =>
+        prev.map((r) => (dueIds.has(r.id) ? { ...r, status: 'triggered', updatedAt } : r))
+      );
+
+      for (const item of dueList) {
+        if (cloudUser) {
+          void saveScheduledReminderToCloud(cloudUser.uid, {
+            ...item,
+            status: 'triggered',
+            updatedAt,
+          }).catch(() => {});
+        }
+        playAssistantChime('wake', voiceProfile.soundTheme, voiceProfile.speechVolume);
+        const announcement = applyGreetingPrefix(
+          `Yaad dilane ka time ho gaya hai: ${item.title}`,
+          voiceProfile,
+          false
+        );
+        speakFeedback(announcement);
+        setActiveOverlay({
+          statusLabel: 'Speaking Reminder Due',
+          transcript: `Scheduled Alert · ${item.title}`,
+          spokenResponse: announcement,
+          result: null,
+          isListening: false,
+        });
+      }
+    }, 1000);
+    return () => window.clearInterval(intervalId);
+  }, [cloudUser, hasPendingSpeakingReminders, scheduledReminders, speakFeedback, voiceProfile]);
+
+  // Vault CRUD handlers (local state + live Firestore sync when signed in)
+  const handleAddMemory = useCallback(
+    (key: string, fact: string, category: MemoryCategory) => {
+      const nowIso = new Date().toISOString();
+      const entry: MemoryFact = {
+        id: `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        key: key.trim().slice(0, 80) || 'Personal Note',
+        fact: fact.trim().slice(0, 400),
+        category,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      setMemories((prev) => [entry, ...prev]);
+      if (cloudUser) {
+        void saveMemoryToCloud(cloudUser.uid, entry).catch((err) => {
+          setCloudError(err instanceof Error ? err.message : 'Cloud save failed.');
+        });
+      }
+      return entry;
+    },
+    [cloudUser]
+  );
+
+  const handleDeleteMemory = useCallback(
+    (id: string) => {
+      setMemories((prev) => prev.filter((m) => m.id !== id));
+      if (cloudUser) {
+        void deleteMemoryFromCloud(cloudUser.uid, id).catch(() => {});
+      }
+    },
+    [cloudUser]
+  );
+
+  const handleAddExpense = useCallback(
+    (amount: number, category: ExpenseCategory, note: string) => {
+      const nowIso = new Date().toISOString();
+      const entry: ExpenseEntry = {
+        id: `exp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        amount: Math.round(amount * 100) / 100,
+        category,
+        note: note.trim().slice(0, 160) || category,
+        dateIso: todayIsoDate(),
+        createdAt: nowIso,
+      };
+      setExpenses((prev) => [entry, ...prev]);
+      if (cloudUser) {
+        void saveExpenseToCloud(cloudUser.uid, entry).catch((err) => {
+          setCloudError(err instanceof Error ? err.message : 'Expense sync failed.');
+        });
+      }
+      return entry;
+    },
+    [cloudUser]
+  );
+
+  const handleDeleteExpense = useCallback(
+    (id: string) => {
+      setExpenses((prev) => prev.filter((e) => e.id !== id));
+      if (cloudUser) {
+        void deleteExpenseFromCloud(cloudUser.uid, id).catch(() => {});
+      }
+    },
+    [cloudUser]
+  );
+
+  const handleAddHabit = useCallback(
+    (name: string) => {
+      const nowIso = new Date().toISOString();
+      const entry: HabitEntry = {
+        id: `hab_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: name.trim().slice(0, 100),
+        streak: 0,
+        lastCheckedDate: '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      setHabits((prev) => [entry, ...prev]);
+      if (cloudUser) {
+        void saveHabitToCloud(cloudUser.uid, entry).catch(() => {});
+      }
+      return entry;
+    },
+    [cloudUser]
+  );
+
+  const handleCheckHabitToday = useCallback(
+    (idOrName: string): HabitEntry => {
+      const today = todayIsoDate();
+      const nowIso = new Date().toISOString();
+      const lowerTarget = idOrName.toLowerCase();
+      const existing = habits.find(
+        (h) => h.id === idOrName || h.name.toLowerCase().includes(lowerTarget)
+      );
+      const updatedHabit: HabitEntry = existing
+        ? {
+            ...existing,
+            streak: existing.lastCheckedDate === today ? existing.streak : existing.streak + 1,
+            lastCheckedDate: today,
+            updatedAt: nowIso,
+          }
+        : {
+            id: `hab_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: idOrName.trim().slice(0, 100) || 'Daily Habit',
+            streak: 1,
+            lastCheckedDate: today,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+
+      setHabits((prev) => {
+        const idx = prev.findIndex((h) => h.id === updatedHabit.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = updatedHabit;
+          return next;
+        }
+        return [updatedHabit, ...prev];
+      });
+      if (cloudUser) {
+        void saveHabitToCloud(cloudUser.uid, updatedHabit).catch(() => {});
+      }
+      return updatedHabit;
+    },
+    [cloudUser, habits]
+  );
+
+  const handleDeleteHabit = useCallback(
+    (id: string) => {
+      setHabits((prev) => prev.filter((h) => h.id !== id));
+      if (cloudUser) {
+        void deleteHabitFromCloud(cloudUser.uid, id).catch(() => {});
+      }
+    },
+    [cloudUser]
+  );
+
+  const handleScheduleSpeakingReminder = useCallback(
+    (title: string, dueAtMs: number) => {
+      const nowIso = new Date().toISOString();
+      const entry: ScheduledReminder = {
+        id: `rem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        title: title.trim().slice(0, 200),
+        dueAtMs,
+        status: 'pending',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      setScheduledReminders((prev) => [entry, ...prev]);
+      if (cloudUser) {
+        void saveScheduledReminderToCloud(cloudUser.uid, entry).catch(() => {});
+      }
+      return entry;
+    },
+    [cloudUser]
+  );
+
+  const handleCompleteScheduledReminder = useCallback(
+    (id: string) => {
+      const updatedAt = new Date().toISOString();
+      let updated: ScheduledReminder | null = null;
+      setScheduledReminders((prev) =>
+        prev.map((r) => {
+          if (r.id === id) {
+            updated = { ...r, status: 'completed', updatedAt };
+            return updated;
+          }
+          return r;
+        })
+      );
+      if (updated && cloudUser) {
+        void saveScheduledReminderToCloud(cloudUser.uid, updated).catch(() => {});
+      }
+    },
+    [cloudUser]
+  );
+
+  const handleDeleteScheduledReminder = useCallback(
+    (id: string) => {
+      setScheduledReminders((prev) => prev.filter((r) => r.id !== id));
+      if (cloudUser) {
+        void deleteScheduledReminderFromCloud(cloudUser.uid, id).catch(() => {});
+      }
+    },
+    [cloudUser]
+  );
+
+  const handleSignInGoogle = useCallback(async () => {
+    setCloudSyncBusy(true);
+    setCloudError(null);
+    try {
+      const user = await signInWithGoogle();
+      await pushLocalVaultToCloud(user.uid, {
+        memories,
+        expenses,
+        habits,
+        reminders: scheduledReminders,
+      });
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+    } finally {
+      setCloudSyncBusy(false);
+    }
+  }, [expenses, habits, memories, scheduledReminders]);
+
+  const handleSignOutGoogle = useCallback(async () => {
+    setCloudError(null);
+    try {
+      await signOutJarvis();
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : 'Sign-Out failed.');
+    }
+  }, []);
+
+  const handlePushLocalToCloud = useCallback(async () => {
+    if (!cloudUser) return;
+    setCloudSyncBusy(true);
+    setCloudError(null);
+    try {
+      await pushLocalVaultToCloud(cloudUser.uid, {
+        memories,
+        expenses,
+        habits,
+        reminders: scheduledReminders,
+      });
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : 'Cloud sync failed.');
+    } finally {
+      setCloudSyncBusy(false);
+    }
+  }, [cloudUser, expenses, habits, memories, scheduledReminders]);
 
   // Live 1-second REC ticker while hands-free auto-start video recording is active
   const isRecordingVideo = screenState.view === 'video_record';
@@ -976,6 +1361,68 @@ export default function App() {
     [inbox, logs.length, speakFeedback, voiceProfile]
   );
 
+  const handleConfirmPendingDraft = useCallback(() => {
+    if (!pendingDraft) return;
+    const draft = pendingDraft;
+    setPendingDraft(null);
+    const snapshot = {
+      contacts,
+      apps: SEED_APPS,
+      inbox,
+      alarms,
+      reminders,
+      media: mediaState,
+    };
+    if (draft.channel === 'email') {
+      const reply = applyGreetingPrefix(
+        `${draft.target || 'Recipient'} ke liye email draft bhej diya gaya hai: "${draft.message}"`,
+        voiceProfile,
+        false
+      );
+      speakFeedback(reply);
+      setActiveOverlay({
+        statusLabel: 'Email Draft Sent',
+        transcript: `Send Email to ${draft.target}`,
+        spokenResponse: reply,
+        result: null,
+        isListening: false,
+      });
+      return;
+    }
+    const cmd: VoiceCommand =
+      draft.channel === 'sms'
+        ? { type: 'SendSms', recipientQuery: draft.target, message: draft.message }
+        : { type: 'SendWhatsApp', recipientQuery: draft.target, message: draft.message };
+    const result = dispatchVoiceCommand(
+      cmd,
+      {
+        lockMode,
+        allowLockedCalls,
+        allowLockedSms,
+        allowLockedNotifications,
+        isConfirmed: true,
+        permissions,
+      },
+      snapshot
+    );
+    applyDispatchedResult(`Send draft to ${draft.target}`, result, lockMode, 'local');
+  }, [
+    alarms,
+    allowLockedCalls,
+    allowLockedNotifications,
+    allowLockedSms,
+    applyDispatchedResult,
+    contacts,
+    inbox,
+    lockMode,
+    mediaState,
+    pendingDraft,
+    permissions,
+    reminders,
+    speakFeedback,
+    voiceProfile,
+  ]);
+
   const runCommandPipeline = useCallback(
     async (
       utterance: string,
@@ -1125,6 +1572,25 @@ export default function App() {
         });
         speakFeedback(cancelText);
         return;
+      }
+
+      // Fast confirmation handling for Smart Message Drafts ("Haan bhej do" / "Cancel")
+      if (pendingDraft) {
+        const lowerDraftReply = utterance.trim().toLowerCase();
+        if (/\b(haan|ha|han|yes|bhej|bhejo|send|ok|okay|confirm)\b/.test(lowerDraftReply)) {
+          handleConfirmPendingDraft();
+          return;
+        }
+        if (/\b(nahi|na|no|cancel|mat\s+bhejo|chhodo|rehne\s+do)\b/.test(lowerDraftReply)) {
+          setPendingDraft(null);
+          recordJarvisTurn({
+            statusLabel: 'Draft Cancelled',
+            spokenReply: 'Theek hai, message draft cancel kar diya.',
+            stage: 'SmartDraftComposer',
+            detail: 'User cancelled pending message draft.',
+          });
+          return;
+        }
       }
 
       // 1. Multi-turn conversational follow-ups (Dual-SIM Call Selection / Hindi Mood Music)
@@ -1884,6 +2350,118 @@ export default function App() {
         }
       }
 
+      // 8G. Offline Personal Vault commands (Long-Term Memory, Expenses, Habits & Exact-Time Speaking Reminders)
+      const offlineVaultAction = matchOfflineVaultCommand(effectiveUtterance, {
+        memories,
+        expenses,
+        habits,
+      });
+      if (offlineVaultAction && (brainMode === 'local' || opts?.forceLocal)) {
+        switch (offlineVaultAction.kind) {
+          case 'remember': {
+            const saved = handleAddMemory(
+              offlineVaultAction.key,
+              offlineVaultAction.fact,
+              offlineVaultAction.category
+            );
+            recordJarvisTurn({
+              statusLabel: 'Memory Saved',
+              spokenReply: `Hamesha ke liye yaad rakh liya: ${saved.fact}.`,
+              stage: 'PersonalVault.Memory',
+              detail: `Saved long-term memory (${saved.category}): ${saved.key}`,
+            });
+            return;
+          }
+          case 'recall': {
+            const text =
+              offlineVaultAction.matches.length > 0
+                ? `Mujhe yaad hai: ${offlineVaultAction.matches
+                    .slice(0, 3)
+                    .map((m) => m.fact)
+                    .join('. ')}.`
+                : 'Is baare me abhi koi saved memory nahi mili.';
+            recordJarvisTurn({
+              statusLabel: 'Memory Recalled',
+              spokenReply: text,
+              stage: 'PersonalVault.Memory',
+              detail: `Recalled ${offlineVaultAction.matches.length} matching memories.`,
+            });
+            return;
+          }
+          case 'log_expense': {
+            const saved = handleAddExpense(
+              offlineVaultAction.amount,
+              offlineVaultAction.category,
+              offlineVaultAction.note
+            );
+            recordJarvisTurn({
+              statusLabel: `Expense ₹${saved.amount}`,
+              spokenReply: `${saved.amount} rupaye (${saved.note}) aapke ${saved.category} kharche me note kar liye hain.`,
+              stage: 'PersonalVault.Expense',
+              detail: `Logged ₹${saved.amount} (${saved.category}).`,
+            });
+            return;
+          }
+          case 'expense_summary': {
+            const sum = formatExpenseSummary(expenses, offlineVaultAction.mode);
+            recordJarvisTurn({
+              statusLabel: 'Expense Summary',
+              spokenReply: sum.spokenReply,
+              stage: 'PersonalVault.Expense',
+              detail: `Calculated ${offlineVaultAction.mode} expense summary (₹${sum.total}).`,
+            });
+            return;
+          }
+          case 'habit_done': {
+            const h = handleCheckHabitToday(offlineVaultAction.name);
+            recordJarvisTurn({
+              statusLabel: `Habit Streak ${h?.streak ?? 1}d`,
+              spokenReply: `Shabash! "${h?.name ?? offlineVaultAction.name}" aaj ke liye complete mark kar diya — streak ab ${h?.streak ?? 1} din hai.`,
+              stage: 'PersonalVault.Habit',
+              detail: `Checked habit "${offlineVaultAction.name}" for today.`,
+            });
+            return;
+          }
+          case 'habit_add': {
+            const h = handleAddHabit(offlineVaultAction.name);
+            recordJarvisTurn({
+              statusLabel: 'Habit Added',
+              spokenReply: `"${h.name}" ko aapki daily habits list me add kar diya hai.`,
+              stage: 'PersonalVault.Habit',
+              detail: `Added daily habit "${h.name}".`,
+            });
+            return;
+          }
+          case 'habit_status': {
+            const summary =
+              habits.length === 0
+                ? 'Abhi koi daily habit track nahi ho rahi hai.'
+                : habits.map((h) => `${h.name}: ${h.streak} din streak`).join(', ');
+            recordJarvisTurn({
+              statusLabel: 'Daily Habits',
+              spokenReply: summary,
+              stage: 'PersonalVault.Habit',
+              detail: `Read ${habits.length} habits.`,
+            });
+            return;
+          }
+          case 'schedule_reminder': {
+            handleScheduleSpeakingReminder(offlineVaultAction.title, offlineVaultAction.dueAtMs);
+            const tLabel = new Date(offlineVaultAction.dueAtMs).toLocaleTimeString('en-IN', {
+              hour: '2-digit',
+              minute: '2-digit',
+            });
+            recordJarvisTurn({
+              statusLabel: `Speaking Alert · ${tLabel}`,
+              spokenReply: `${tLabel} par main aapko bolkar yaad dila dunga: ${offlineVaultAction.title}.`,
+              stage: 'PersonalVault.SpeakingReminder',
+              detail: `Scheduled speaking alert for ${tLabel}.`,
+            });
+            return;
+          }
+        }
+      }
+
       if (brainMode === 'local' || opts?.forceLocal) {
         const result = dispatchVoiceCommand(
           effectiveQuickParse,
@@ -1901,74 +2479,439 @@ export default function App() {
         return;
       }
 
-      // Gemini AI conversational NLU via server-side Express proxy (with automatic offline fallback)
+      // Unified Online AI Brain via server-side Express proxy (understands indirect natural Hinglish/English,
+      // executes single or multi-step device actions, chains live Google Search, and falls back seamlessly offline)
       setIsThinking(true);
       setActiveOverlay({
-        statusLabel: `${voiceProfile.assistantName} Thinking...`,
+        statusLabel: `${voiceProfile.assistantName} AI Brain...`,
         transcript: utterance,
-        spokenResponse: 'Processing your Hinglish/English request...',
+        spokenResponse: 'Aapki baat samajh kar smart action le raha hoon...',
         result: null,
         isListening: false,
         isThinking: true,
       });
 
       try {
-        const aiRes = await converseWithJarvis({
+        const aiPlan = await understandWithJarvisAi({
           utterance: effectiveUtterance,
-          lockMode: effectiveLockMode,
-          hasPendingConfirmation: Boolean(pendingConfirmCommand),
+          assistantName: voiceProfile.assistantName,
           greetingPrefix: voiceProfile.greetingPrefix,
           greetingMode: voiceProfile.greetingMode,
-          assistantName: voiceProfile.assistantName,
-          assistantGender: voiceProfile.assistantGender,
-          recentTurns: logs.slice(0, 4).map((l) => ({
-            utterance: l.utterance,
-            reply: l.replyText,
-          })),
-          snapshot,
+          gender: voiceProfile.assistantGender,
+          locale: speechLocale,
+          recentTurns: logs
+            .slice(0, 8)
+            .reverse()
+            .map((l) => ({
+              utterance: l.utterance,
+              reply: l.replyText,
+            })),
+          deviceSnapshot: {
+            localTime: new Date().toLocaleTimeString('en-IN', {
+              hour: '2-digit',
+              minute: '2-digit',
+            }),
+            batteryPercent: hardware.batteryPct,
+            lockMode: effectiveLockMode,
+            hasPendingConfirmation: Boolean(pendingConfirmCommand),
+            contacts: snapshot.contacts.map((c) => c.displayName),
+            unreadNotifications: snapshot.inbox
+              .filter((m) => m.unread)
+              .slice(0, 6)
+              .map((m) => ({
+                app: m.channel,
+                sender: m.senderName,
+                text: m.body.slice(0, 120),
+              })),
+            apps: snapshot.apps.map((a) => a.label),
+            notesCount: notes.length,
+            reminders: snapshot.reminders.filter((r) => !r.completed).map((r) => r.title),
+            longTermMemories: memories.slice(0, 15).map((m) => ({
+              key: m.key,
+              fact: m.fact,
+            })),
+            monthlyExpensesSummary: formatExpenseSummary(expenses, 'month').spokenReply,
+            habitsSummary:
+              habits.length === 0
+                ? 'No habits tracked yet.'
+                : habits.map((h) => `${h.name} (${h.streak}d streak)`).join(', '),
+          },
         });
 
         setIsThinking(false);
 
-        if (pendingConfirmCommand && aiRes.command.type === 'ConfirmAction') {
-          const target = pendingConfirmCommand;
-          setPendingConfirmCommand(null);
-          const confirmedRes = dispatchVoiceCommand(
-            target,
+        // Execute any hardware / productivity / navigation actions planned by the AI Brain
+        let nextHw: DeviceHardwareState = { ...hardware };
+        let hwChanged = false;
+        const executedSteps: string[] = [];
+        let primaryTelecomCommand: VoiceCommand | null = null;
+
+        for (const act of aiPlan.actions) {
+          switch (act.type) {
+            case 'torch':
+              nextHw = { ...nextHw, flashlightOn: act.enabled ?? true };
+              hwChanged = true;
+              executedSteps.push(`Torch ${nextHw.flashlightOn ? 'ON' : 'OFF'}`);
+              break;
+            case 'dnd':
+              nextHw = { ...nextHw, dndEnabled: act.enabled ?? true };
+              hwChanged = true;
+              executedSteps.push(`DND ${nextHw.dndEnabled ? 'ON' : 'OFF'}`);
+              break;
+            case 'ringer': {
+              const rMode =
+                act.mode === 'vibrate' || act.mode === 'normal' || act.mode === 'silent'
+                  ? act.mode
+                  : 'silent';
+              nextHw = { ...nextHw, ringerMode: rMode };
+              hwChanged = true;
+              executedSteps.push(`Ringer: ${rMode}`);
+              break;
+            }
+            case 'brightness': {
+              const pct =
+                act.percent ??
+                (act.mode === 'low' || act.mode === 'dim'
+                  ? 22
+                  : act.mode === 'high' || act.mode === 'full'
+                    ? 100
+                    : 60);
+              nextHw = { ...nextHw, brightnessPct: Math.max(10, Math.min(100, pct)) };
+              hwChanged = true;
+              executedSteps.push(`Brightness ${nextHw.brightnessPct}%`);
+              break;
+            }
+            case 'volume': {
+              const pct =
+                act.mode === 'mute'
+                  ? 0
+                  : act.mode === 'max' || act.mode === 'full'
+                    ? 100
+                    : act.mode === 'up'
+                      ? Math.min(100, nextHw.mediaVolumePct + 20)
+                      : act.mode === 'down'
+                        ? Math.max(0, nextHw.mediaVolumePct - 20)
+                        : (act.percent ?? 60);
+              nextHw = { ...nextHw, mediaVolumePct: Math.max(0, Math.min(100, pct)) };
+              hwChanged = true;
+              executedSteps.push(`Volume ${nextHw.mediaVolumePct}%`);
+              break;
+            }
+            case 'smart_routine': {
+              const r = (act.routine ?? '').toLowerCase();
+              if (r === 'sleep' || r === 'night') {
+                nextHw = { ...nextHw, dndEnabled: true, brightnessPct: 15, flashlightOn: false };
+                hwChanged = true;
+                executedSteps.push('Sleep Routine');
+              } else if (r === 'office' || r === 'meeting') {
+                nextHw = { ...nextHw, dndEnabled: true, ringerMode: 'vibrate' };
+                hwChanged = true;
+                executedSteps.push('Office Routine');
+              } else if (r === 'driving') {
+                nextHw = { ...nextHw, drivingModeActive: true, ringerMode: 'normal', mediaVolumePct: 85 };
+                hwChanged = true;
+                executedSteps.push('Driving Routine');
+              } else if (r === 'study' || r === 'focus') {
+                nextHw = { ...nextHw, dndEnabled: true, ringerMode: 'silent' };
+                hwChanged = true;
+                executedSteps.push('Study Routine');
+              } else if (r === 'gym' || r === 'workout') {
+                nextHw = { ...nextHw, mediaVolumePct: 90 };
+                hwChanged = true;
+                executedSteps.push('Gym Routine');
+              }
+              break;
+            }
+            case 'add_note': {
+              const content = (act.message || act.label || '').trim();
+              if (content) {
+                const cat: NoteCategory =
+                  act.category === 'shopping' || act.category === 'todo' ? act.category : 'note';
+                setNotes((prev) => [
+                  {
+                    id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    content,
+                    category: cat,
+                    completed: false,
+                    createdAt: new Date().toTimeString().slice(0, 5),
+                  },
+                  ...prev,
+                ]);
+                executedSteps.push(`Saved ${cat}`);
+              }
+              break;
+            }
+            case 'set_timer': {
+              const secs = Math.max(5, act.seconds ?? 300);
+              const label = act.label || 'AI Timer';
+              setTimers((prev) => [
+                {
+                  id: `timer-${Date.now()}`,
+                  label,
+                  totalSeconds: secs,
+                  remainingSeconds: secs,
+                  status: 'running',
+                },
+                ...prev,
+              ]);
+              executedSteps.push(`Timer (${secs}s)`);
+              break;
+            }
+            case 'navigate': {
+              const dest = (act.query || act.target || '').trim();
+              if (dest) {
+                setScreenState({
+                  view: 'navigation',
+                  destination: dest,
+                  mapsUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(dest)}`,
+                });
+                executedSteps.push(`Maps: ${dest}`);
+              }
+              break;
+            }
+            case 'call':
+              if (act.target) primaryTelecomCommand = { type: 'MakeCall', recipientQuery: act.target };
+              break;
+            case 'whatsapp':
+              if (act.target) {
+                primaryTelecomCommand = {
+                  type: 'SendWhatsApp',
+                  recipientQuery: act.target,
+                  message: act.message || 'Hello',
+                };
+              }
+              break;
+            case 'sms':
+              if (act.target) {
+                primaryTelecomCommand = {
+                  type: 'SendSms',
+                  recipientQuery: act.target,
+                  message: act.message || 'Hello',
+                };
+              }
+              break;
+            case 'open_app':
+              if (act.appName) primaryTelecomCommand = { type: 'OpenApp', appNameQuery: act.appName };
+              break;
+            case 'set_alarm': {
+              const hh = String(act.hour24 ?? 7).padStart(2, '0');
+              const mm = String(act.minute ?? 0).padStart(2, '0');
+              primaryTelecomCommand = {
+                type: 'SetAlarm',
+                time24: `${hh}:${mm}`,
+                label: act.label || 'AI Alarm',
+              };
+              break;
+            }
+            case 'add_reminder':
+              primaryTelecomCommand = {
+                type: 'AddReminder',
+                timeLabel: act.label || 'Today',
+                title: act.message || act.label || 'Voice Reminder',
+              };
+              break;
+            case 'media_control':
+            case 'play_music': {
+              const m = (act.mode ?? 'play').toLowerCase();
+              const action =
+                m === 'pause' || m === 'next' || m === 'previous' || m === 'toggle' ? m : 'play';
+              primaryTelecomCommand = { type: 'MediaControl', action };
+              break;
+            }
+            case 'read_notifications': {
+              const ch =
+                act.category === 'gmail' ||
+                act.category === 'whatsapp' ||
+                act.category === 'sms' ||
+                act.category === 'missed_call'
+                  ? act.category
+                  : 'all';
+              primaryTelecomCommand = {
+                type: 'ReadInbox',
+                channel: ch,
+                senderQuery: act.target || undefined,
+                unreadOnly: true,
+              };
+              break;
+            }
+            case 'reply_notification':
+              if (act.target && act.message) {
+                primaryTelecomCommand = {
+                  type: 'ReplyMessage',
+                  senderQuery: act.target,
+                  channel: 'auto',
+                  message: act.message,
+                };
+              }
+              break;
+            case 'morning_briefing':
+              primaryTelecomCommand = { type: 'MorningBriefing' };
+              break;
+            case 'camera_vision': {
+              const promptQ = (act.query || effectiveUtterance || 'Is photo mein kya hai?').trim();
+              setSuiteVisionPrompt(promptQ);
+              setSuiteInitialTab('vision');
+              setActiveView('suite');
+              executedSteps.push('Opened Camera Vision');
+              break;
+            }
+            case 'remember_fact': {
+              const fact = (act.message || act.query || '').trim();
+              if (fact) {
+                const key = (act.label || fact.split(/\s+/).slice(0, 4).join(' ')).trim();
+                const cat = (
+                  ['personal', 'family', 'vehicle', 'work', 'preference', 'other'].includes(
+                    act.category || ''
+                  )
+                    ? act.category
+                    : inferMemoryCategory(fact)
+                ) as MemoryCategory;
+                handleAddMemory(key, fact, cat);
+                executedSteps.push(`Remembered: ${key}`);
+              }
+              break;
+            }
+            case 'recall_memory': {
+              executedSteps.push(`Recalled from ${memories.length} memories`);
+              break;
+            }
+            case 'forget_memory': {
+              const q = (act.query || act.label || '').toLowerCase().trim();
+              const match = memories.find(
+                (m) => m.key.toLowerCase().includes(q) || m.fact.toLowerCase().includes(q)
+              );
+              if (match) {
+                handleDeleteMemory(match.id);
+                executedSteps.push(`Forgot: ${match.key}`);
+              }
+              break;
+            }
+            case 'schedule_reminder': {
+              const title = (act.message || act.label || 'Reminder').trim();
+              const dueAtMs = computeReminderDueAtMs({
+                delayMinutes: act.delayMinutes,
+                hour24: act.hour24,
+                minute: act.minute,
+              });
+              handleScheduleSpeakingReminder(title, dueAtMs);
+              executedSteps.push(`Speaking Reminder: ${title}`);
+              break;
+            }
+            case 'translate': {
+              const sourceText = (act.message || act.query || effectiveUtterance).trim();
+              const lang = (act.targetLanguage || act.target || 'English').trim();
+              setSuiteTranslateText(sourceText);
+              setSuiteTranslateLang(lang);
+              try {
+                const tr = await translateWithJarvis({ text: sourceText, targetLanguage: lang });
+                aiPlan.spokenReply = tr.pronunciationHint
+                  ? `${tr.translatedText} (${tr.pronunciationHint})`
+                  : tr.translatedText;
+                executedSteps.push(`Translated to ${lang}`);
+              } catch {
+                executedSteps.push(`Translator (${lang})`);
+              }
+              break;
+            }
+            case 'log_expense': {
+              const amt = Number(act.amount ?? 0);
+              if (amt > 0) {
+                const note = (act.message || act.label || 'Expense').trim();
+                const cat = (
+                  ['food', 'transport', 'bills', 'shopping', 'health', 'other'].includes(
+                    act.category || ''
+                  )
+                    ? act.category
+                    : inferExpenseCategory(note)
+                ) as ExpenseCategory;
+                handleAddExpense(amt, cat, note);
+                executedSteps.push(`Logged ₹${amt} (${cat})`);
+              }
+              break;
+            }
+            case 'expense_summary': {
+              const mode = act.mode === 'today' || act.mode === 'all' ? act.mode : 'month';
+              const sum = formatExpenseSummary(expenses, mode);
+              aiPlan.spokenReply = applyGreetingPrefix(sum.spokenReply, voiceProfile, false);
+              executedSteps.push(`Expense Summary (${mode})`);
+              break;
+            }
+            case 'track_habit': {
+              const hMode = (act.mode || 'status').toLowerCase();
+              const hName = (act.label || act.message || '').trim();
+              if (hMode === 'done' || hMode === 'complete') {
+                handleCheckHabitToday(hName || habits[0]?.name || 'Daily Habit');
+                executedSteps.push(`Habit Done: ${hName || 'Daily Habit'}`);
+              } else if (hMode === 'add' || hMode === 'create') {
+                if (hName) {
+                  handleAddHabit(hName);
+                  executedSteps.push(`Habit Added: ${hName}`);
+                }
+              } else {
+                executedSteps.push(`Checked ${habits.length} habits`);
+              }
+              break;
+            }
+            case 'draft_message': {
+              const ch =
+                act.category === 'email' || act.category === 'sms' ? act.category : 'whatsapp';
+              const body = (act.message || '').trim();
+              if (body) {
+                setPendingDraft({
+                  channel: ch,
+                  target: act.target || '',
+                  subject: act.subject || undefined,
+                  message: body,
+                });
+                aiPlan.quickReplies = ['Haan bhej do', 'Cancel karo'];
+                executedSteps.push(`Prepared ${ch} draft`);
+              }
+              break;
+            }
+            default:
+              break;
+          }
+        }
+
+        if (hwChanged) {
+          setHardware(nextHw);
+        }
+
+        if (primaryTelecomCommand) {
+          const result = dispatchVoiceCommand(
+            primaryTelecomCommand,
             {
               lockMode: effectiveLockMode,
               allowLockedCalls,
               allowLockedSms,
               allowLockedNotifications,
-              isConfirmed: true,
+              isConfirmed: Boolean(opts?.confirmed),
               permissions,
             },
             snapshot,
-            aiRes.spokenReply
+            aiPlan.spokenReply
           );
-          applyDispatchedResult(
-            utterance,
-            attachSpeakerStep(confirmedRes),
-            effectiveLockMode,
-            'gemini'
-          );
+          applyDispatchedResult(utterance, attachSpeakerStep(result), effectiveLockMode, 'gemini');
           return;
         }
 
-        const result = dispatchVoiceCommand(
-          aiRes.command,
-          {
-            lockMode: effectiveLockMode,
-            allowLockedCalls,
-            allowLockedSms,
-            allowLockedNotifications,
-            isConfirmed: Boolean(opts?.confirmed),
-            permissions,
-          },
-          snapshot,
-          aiRes.spokenReply
-        );
-        applyDispatchedResult(utterance, attachSpeakerStep(result), effectiveLockMode, 'gemini');
+        recordJarvisTurn({
+          statusLabel:
+            aiPlan.sources.length > 0
+              ? `${aiPlan.statusBadge} (${aiPlan.sources.length} sources)`
+              : aiPlan.statusBadge,
+          spokenReply: aiPlan.spokenReply,
+          stage: aiPlan.needsLiveSearch ? 'OnlineAiBrain.LiveSearch' : 'OnlineAiBrain.Gemini',
+          detail:
+            executedSteps.length > 0
+              ? `Executed AI plan: ${executedSteps.join(', ')}.`
+              : aiPlan.sources.length > 0
+                ? `Grounded answer with ${aiPlan.sources.length} web sources.`
+                : 'Natural conversational understanding via Online AI Brain.',
+          source: 'gemini',
+          quickReplies: aiPlan.quickReplies,
+          searchSources: aiPlan.sources,
+        });
       } catch (err) {
         setIsThinking(false);
         // Automatic offline resilience: execute via local offline rule engine if network/API is unreachable
@@ -2019,15 +2962,26 @@ export default function App() {
       calendarEvents,
       contacts,
       customRules,
+      expenses,
+      habits,
+      handleAddExpense,
+      handleAddHabit,
+      handleAddMemory,
+      handleCheckHabitToday,
+      handleConfirmPendingDraft,
+      handleDeleteMemory,
       handleRunRoutineDirect,
+      handleScheduleSpeakingReminder,
       handleStopVideoRecord,
       hardware,
       inbox,
       lockMode,
       logs,
       mediaState,
+      memories,
       notes,
       pendingConfirmCommand,
+      pendingDraft,
       pendingPrompt,
       permissions,
       recordedClips.length,
@@ -2441,6 +3395,7 @@ export default function App() {
 
   const navItems: { id: WorkspaceView; label: string; icon: typeof Smartphone }[] = [
     { id: 'simulator', label: 'Live Simulator', icon: Smartphone },
+    { id: 'suite', label: 'AI Super Suite', icon: Sparkles },
     { id: 'source', label: 'Kotlin Source', icon: Code2 },
     { id: 'matrix', label: 'Lock-Screen Matrix', icon: Lock },
     { id: 'permissions', label: 'Permissions & Guide', icon: ShieldCheck },
@@ -2510,39 +3465,64 @@ export default function App() {
               </h1>
             </div>
 
-            <button
-              type="button"
-              onClick={handleDownloadProjectZip}
-              className="flex items-center gap-2 rounded-lg bg-emerald-800 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-emerald-900 whitespace-nowrap shrink-0"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span className="sm:hidden">Export ZIP</span>
-              <span className="hidden sm:inline">Download Android Project</span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (cloudUser) {
+                    setActiveView('suite');
+                  } else {
+                    void handleSignInGoogle();
+                  }
+                }}
+                className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                  cloudUser
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Cloud className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">
+                  {cloudUser ? 'Cloud Synced' : 'Sign In & Sync'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleDownloadProjectZip}
+                className="flex items-center gap-2 rounded-lg bg-emerald-800 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-emerald-900 whitespace-nowrap shrink-0"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span className="sm:hidden">Export ZIP</span>
+                <span className="hidden sm:inline">Download Android Project</span>
+              </button>
+            </div>
           </header>
 
           {/* Mobile Section Navigation */}
           <nav
             aria-label="Mobile workspace sections"
-            className="grid grid-cols-4 gap-1 border-b border-slate-200 bg-white px-3 py-2 md:hidden"
+            className="grid grid-cols-5 gap-1 border-b border-slate-200 bg-white px-3 py-2 md:hidden"
           >
             {navItems.map((item) => {
               const isActive = activeView === item.id;
               const mobileLabel =
                 item.id === 'simulator'
                   ? 'Simulator'
-                  : item.id === 'source'
-                    ? 'Source'
-                    : item.id === 'matrix'
-                      ? 'Lock Matrix'
-                      : 'Permissions';
+                  : item.id === 'suite'
+                    ? 'AI Suite'
+                    : item.id === 'source'
+                      ? 'Source'
+                      : item.id === 'matrix'
+                        ? 'Matrix'
+                        : 'Setup';
               return (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => setActiveView(item.id)}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`truncate rounded-md px-2 py-2 text-center text-xs font-medium transition-colors whitespace-nowrap ${
+                  className={`truncate rounded-md px-1.5 py-2 text-center text-[11px] font-medium transition-colors whitespace-nowrap ${
                     isActive
                       ? 'bg-emerald-800 text-white'
                       : 'text-slate-600 hover:bg-slate-100'
@@ -2770,6 +3750,41 @@ export default function App() {
                 onStopVideoRecord={() => {
                   handleStopVideoRecord('Stop & Save Video');
                 }}
+              />
+            )}
+
+            {activeView === 'suite' && (
+              <SuperAssistantSuite
+                initialTab={suiteInitialTab}
+                initialVisionPrompt={suiteVisionPrompt}
+                initialTranslateText={suiteTranslateText}
+                initialTranslateLang={suiteTranslateLang}
+                assistantName={voiceProfile.assistantName}
+                speechLocale={speechLocale}
+                cloudUser={cloudUser}
+                cloudSyncBusy={cloudSyncBusy}
+                cloudError={cloudError}
+                onSignInGoogle={() => void handleSignInGoogle()}
+                onSignOutGoogle={() => void handleSignOutGoogle()}
+                onPushLocalToCloud={() => void handlePushLocalToCloud()}
+                memories={memories}
+                onAddMemory={handleAddMemory}
+                onDeleteMemory={handleDeleteMemory}
+                expenses={expenses}
+                onAddExpense={handleAddExpense}
+                onDeleteExpense={handleDeleteExpense}
+                habits={habits}
+                onAddHabit={handleAddHabit}
+                onCheckHabitToday={handleCheckHabitToday}
+                onDeleteHabit={handleDeleteHabit}
+                scheduledReminders={scheduledReminders}
+                onScheduleReminder={handleScheduleSpeakingReminder}
+                onCompleteReminder={handleCompleteScheduledReminder}
+                onDeleteReminder={handleDeleteScheduledReminder}
+                pendingDraft={pendingDraft}
+                onConfirmDraft={handleConfirmPendingDraft}
+                onCancelDraft={() => setPendingDraft(null)}
+                onSpeakText={speakFeedback}
               />
             )}
 

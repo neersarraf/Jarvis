@@ -13,6 +13,8 @@ import setupActivityKt from '../../android-app/app/src/main/java/com/voiceassist
 import floatingOverlayKt from '../../android-app/app/src/main/java/com/voiceassist/jarvis/ui/JarvisFloatingOverlayController.kt?raw';
 import videoRecorderActivityKt from '../../android-app/app/src/main/java/com/voiceassist/jarvis/ui/JarvisVideoRecorderActivity.kt?raw';
 import localMusicPlayerKt from '../../android-app/app/src/main/java/com/voiceassist/jarvis/media/LocalMusicPlayer.kt?raw';
+import personalAssistantVaultKt from '../../android-app/app/src/main/java/com/voiceassist/jarvis/engine/PersonalAssistantVault.kt?raw';
+import reminderReceiverKt from '../../android-app/app/src/main/java/com/voiceassist/jarvis/voice/JarvisReminderReceiver.kt?raw';
 import type { AndroidSourceFile } from './androidConfigFiles';
 
 export const ANDROID_POWER_SUITE_FILES: AndroidSourceFile[] = [
@@ -152,7 +154,7 @@ export const ANDROID_POWER_SUITE_FILES: AndroidSourceFile[] = [
     group: 'Voice Services',
     language: 'kotlin',
     summary:
-      'Hybrid HTTPS bridge for live Google Search Grounding (/api/assistant/search), YouTube Direct Video ID resolution (/api/assistant/youtube-resolve), and cached Realistic Human HD WAV speech (/api/assistant/tts).',
+      'Hybrid HTTPS bridge for the Online AI Brain (/api/assistant/understand — common-sense Hinglish/English understanding, multi-step actions & live search grounding), YouTube Direct Video ID resolution (/api/assistant/youtube-resolve), and cached Realistic Human HD WAV speech (/api/assistant/tts).',
     privilegeNote: 'User-Authorized',
     content: cloudBridgeKt,
   },
@@ -165,5 +167,25 @@ export const ANDROID_POWER_SUITE_FILES: AndroidSourceFile[] = [
       'Quick Settings TileService providing a 1-tap "Hey Jarvis" trigger directly from the Android notification shade or lock screen without leaving the active app.',
     privilegeNote: 'User-Authorized',
     content: quickTileKt,
+  },
+  {
+    id: 'personal-assistant-vault',
+    path: 'app/src/main/java/com/voiceassist/jarvis/engine/PersonalAssistantVault.kt',
+    group: 'Notifications & Utilities',
+    language: 'kotlin',
+    summary:
+      'Persistent Android vault for Long-Term Personal Memory, Voice Expense Tracking, Daily Habit Streaks, AlarmManager Exact-Time Speaking Reminders, and JSON Backup/Restore.',
+    privilegeNote: 'User-Authorized',
+    content: personalAssistantVaultKt,
+  },
+  {
+    id: 'jarvis-reminder-receiver',
+    path: 'app/src/main/java/com/voiceassist/jarvis/voice/JarvisReminderReceiver.kt',
+    group: 'Voice Services',
+    language: 'kotlin',
+    summary:
+      'BroadcastReceiver triggered by AlarmManager at exact reminder time to post a high-priority notification and speak the reminder aloud via Android TextToSpeech.',
+    privilegeNote: 'User-Authorized',
+    content: reminderReceiverKt,
   },
 ];

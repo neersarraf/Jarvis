@@ -11,6 +11,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.sqrt
 
 sealed class VoiceCaptureResult {
     data class Success(val pcmSamples: ShortArray, val peakLevel: Float) : VoiceCaptureResult()
@@ -90,14 +91,38 @@ class OwnerVoiceRecorder(private val context: Context) {
                 }
             }
 
+            val pcm = captured.copyOf(offset)
             val normalizedPeak = peak.toFloat() / Short.MAX_VALUE.toFloat()
-            if (offset < sampleRate / 2 || normalizedPeak < 0.015f) {
+
+            // Strict Voice Activity Gate: reject silence, mic clicks, or steady fan hum immediately
+            if (offset < sampleRate / 2 || normalizedPeak < 0.045f) {
                 return@withContext VoiceCaptureResult.Error(
-                    "Awaaz bahut dheemi thi. Phone ke paas bolkar dobara try karein."
+                    "Koi awaaz nahi suni (0%). Phone ke paas clear 'Hey Jarvis' bolkar dobara try karein."
                 )
             }
 
-            VoiceCaptureResult.Success(captured.copyOf(offset), normalizedPeak)
+            // Require at least 8 voiced frames (~130ms of real speech energy above absolute floor)
+            var activeFrames = 0
+            var pos = 0
+            val frameLen = 512
+            val hop = 256
+            while (pos + frameLen <= pcm.size) {
+                var sumSq = 0.0
+                for (i in 0 until frameLen) {
+                    val v = pcm[pos + i].toDouble() / Short.MAX_VALUE.toDouble()
+                    sumSq += v * v
+                }
+                val rms = sqrt(sumSq / frameLen)
+                if (rms >= 0.018) activeFrames++
+                pos += hop
+            }
+            if (activeFrames < 8) {
+                return@withContext VoiceCaptureResult.Error(
+                    "Clear human voice detect nahi hui (sirf silence/noise tha). Thoda zor se aur clear boliye."
+                )
+            }
+
+            VoiceCaptureResult.Success(pcm, normalizedPeak)
         } catch (ex: Exception) {
             VoiceCaptureResult.Error(ex.localizedMessage ?: "Voice recording failed.")
         } finally {

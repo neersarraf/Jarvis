@@ -19,6 +19,7 @@ import android.provider.AlarmClock
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.MediaStore
+import android.provider.Settings
 import android.telecom.TelecomManager
 import android.telephony.SmsManager
 import android.view.KeyEvent
@@ -28,7 +29,11 @@ import com.voiceassist.jarvis.hardware.DeviceHardwareController
 import com.voiceassist.jarvis.media.LocalMusicPlayer
 import com.voiceassist.jarvis.notifications.AssistantNotificationListenerService
 import com.voiceassist.jarvis.ui.JarvisVideoRecorderActivity
+import com.voiceassist.jarvis.voice.AiBrainResponse
+import com.voiceassist.jarvis.voice.AiPlannedAction
 import com.voiceassist.jarvis.voice.VoiceProfileManager
+import org.json.JSONArray
+import org.json.JSONObject
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -39,7 +44,11 @@ data class JarvisActionOutput(
     val statusBadge: String,
     val success: Boolean = true,
     val autoListenFollowUp: Boolean = false,
-    val quickReplies: List<String> = emptyList()
+    val quickReplies: List<String> = emptyList(),
+    val requestsCameraVision: Boolean = false,
+    val visionPrompt: String = "",
+    val requestsTranslationText: String = "",
+    val requestsTranslationTargetLang: String = ""
 )
 
 private sealed class PendingPrompt {
@@ -49,6 +58,12 @@ private sealed class PendingPrompt {
         val useSpeakerphone: Boolean = false
     ) : PendingPrompt()
     data class AwaitingMusicMood(val preferredSource: String) : PendingPrompt()
+    data class AwaitingDraftConfirm(
+        val channel: String,
+        val target: String,
+        val subject: String,
+        val message: String
+    ) : PendingPrompt()
 }
 
 class JarvisCommandEngine(
@@ -56,7 +71,8 @@ class JarvisCommandEngine(
     private val profileManager: VoiceProfileManager,
     private val customTriggerStore: CustomTriggerStore = CustomTriggerStore(context),
     private val hardwareController: DeviceHardwareController = DeviceHardwareController(context),
-    private val productivityStore: PersonalProductivityStore = PersonalProductivityStore(context)
+    private val productivityStore: PersonalProductivityStore = PersonalProductivityStore(context),
+    val vault: PersonalAssistantVault = PersonalAssistantVault(context)
 ) {
 
     private val remindersPrefs = context.getSharedPreferences("jarvis_reminders", Context.MODE_PRIVATE)
@@ -71,6 +87,594 @@ class JarvisCommandEngine(
 
     fun clearPendingPrompt() {
         pendingPrompt = null
+    }
+
+    fun hasActivePendingPrompt(): Boolean = pendingPrompt != null
+
+    /**
+     * Returns true ONLY for ultra-fast local commands that should never wait for a network round-trip
+     * (wake-word-only ack, active SIM/mood prompt reply, repeat last reply, video stop, or user-defined custom trigger).
+     */
+    fun isInstantLocalOnlyCommand(rawUtterance: String): Boolean {
+        val cleaned = HinglishNaturalUnderstanding.normalize(rawUtterance)
+        if (cleaned.isEmpty()) return true
+        val lower = cleaned.lowercase(Locale.ROOT)
+        if (pendingPrompt != null) {
+            val looksLikeNewCommand = Regex(
+                "\\b(hey\\s+jarvis|jarvis|torch|flashlight|video|selfie|photo|camera|whatsapp|sms|alarm|timer|battery|health|brightness|volume|wifi|wi-fi|bluetooth|dnd|silent|open\\s+|kholo|play\\s+store|amazon|flipkart|google|youtube\\s+par|paas\\s+me|navigate|rasta|emergency|sos|joke|call\\s+)\\b"
+            ).containsMatchIn(lower)
+            if (!looksLikeNewCommand) return true
+        }
+        val wakeMatch = Regex("^(hey\\s+|ok\\s+|okay\\s+|hello\\s+|hi\\s+|suno\\s+)?(jarvis|jarvish|jarves|jarviz|jarvs|charvis|garvis|javis|friday)[,!?.\\s]*")
+            .find(lower)
+        if (wakeMatch != null && lower.removeRange(wakeMatch.range).trim().isEmpty()) return true
+        if (Regex("^(repeat|dobara\\s+bolo|phir\\s+se\\s+bolo|kya\\s+bola|repeat\\s+that|say\\s+again)$").matches(lower)) return true
+        if (isVideoStopIntent(lower)) return true
+        if (customTriggerStore.match(cleaned) != null) return true
+        return false
+    }
+
+    /**
+     * Builds a compact, privacy-safe snapshot of current phone state so the Online AI Brain
+     * can resolve real contact names, summarize unread alerts, and reason with real time & battery.
+     */
+    fun buildDeviceSnapshot(): JSONObject {
+        val snapshot = JSONObject()
+        val now = Date()
+        snapshot.put("localTime", SimpleDateFormat("hh:mm a", Locale.getDefault()).format(now))
+        snapshot.put("localDate", SimpleDateFormat("EEEE, d MMM yyyy", Locale.getDefault()).format(now))
+        snapshot.put("batteryPercent", readBatteryPercent())
+
+        val contactsArr = JSONArray()
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+            val seen = LinkedHashSet<String>()
+            runCatching {
+                context.contentResolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    while (cursor.moveToNext() && seen.size < 30) {
+                        val name = cursor.getString(0)?.trim().orEmpty()
+                        if (name.isNotBlank()) seen.add(name)
+                    }
+                }
+            }
+            for (name in seen) contactsArr.put(name)
+        }
+        snapshot.put("contacts", contactsArr)
+
+        val unreadArr = JSONArray()
+        val unread = AssistantNotificationListenerService.getUnreadMessages()
+        for (msg in unread.take(6)) {
+            unreadArr.put(JSONObject().apply {
+                put("app", msg.appLabel)
+                put("sender", msg.sender.take(48))
+                put("text", msg.body.take(120))
+            })
+        }
+        snapshot.put("unreadNotifications", unreadArr)
+        snapshot.put("notesCount", productivityStore.loadNotes(null).size)
+
+        val remindersArr = JSONArray()
+        for (r in getSavedReminders().take(5)) remindersArr.put(r.take(80))
+        snapshot.put("reminders", remindersArr)
+        snapshot.put("longTermMemories", vault.memoriesSnapshotArray())
+        snapshot.put("monthlyExpensesSummary", vault.summarizeExpenses("month"))
+        snapshot.put("habitsSummary", vault.habitStatusSummary())
+        return snapshot
+    }
+
+    fun extractYoutubeQueryFromAiPlan(plan: AiBrainResponse): String? {
+        val musicAction = plan.actions.firstOrNull { it.type == "play_music" } ?: return null
+        if (musicAction.source.equals("offline", ignoreCase = true)) return null
+        val q = musicAction.query.ifBlank {
+            detectHindiMoodQuery(musicAction.mood.lowercase(Locale.ROOT))?.second ?: musicAction.mood
+        }.trim()
+        return q.ifBlank { null }
+    }
+
+    /**
+     * Executes an Online AI Brain plan natively on the Android phone (supporting single actions,
+     * multi-step actions, live grounded answers, and natural conversational replies).
+     */
+    fun executeAiPlan(plan: AiBrainResponse, resolvedYoutubeUrl: String? = null): JarvisActionOutput {
+        if (plan.actions.isEmpty()) {
+            val reply = plan.spokenReply.trim()
+            if (reply.isNotBlank()) lastSpokenResponse = reply
+            return JarvisActionOutput(
+                spokenText = reply,
+                statusBadge = plan.statusBadge.ifBlank { "AI · Assistant" },
+                success = true,
+                autoListenFollowUp = plan.needsFollowUpMic,
+                quickReplies = plan.quickReplies
+            )
+        }
+
+        val results = mutableListOf<JarvisActionOutput>()
+        for (action in plan.actions) {
+            results.add(executeSingleAiAction(action, resolvedYoutubeUrl))
+        }
+
+        // If any action triggered an interactive follow-up (e.g. Dual-SIM selection, Draft confirm, Camera Vision, or Translator), surface it cleanly!
+        val special = results.firstOrNull {
+            it.autoListenFollowUp || it.requestsCameraVision || it.requestsTranslationText.isNotBlank()
+        }
+        if (special != null) {
+            val spoken = if (special.requestsCameraVision || special.requestsTranslationText.isNotBlank()) {
+                plan.spokenReply.ifBlank { special.spokenText }
+            } else {
+                special.spokenText
+            }
+            val finalOut = special.copy(spokenText = spoken)
+            lastSpokenResponse = finalOut.spokenText
+            return finalOut
+        }
+
+        val failed = results.firstOrNull { !it.success }
+        if (failed != null && results.size == 1) {
+            lastSpokenResponse = failed.spokenText
+            return failed
+        }
+
+        // For actions that read real live device data (health, notes, reminders, notifications, briefing, memories, expenses, habits), combine the actual data cleanly!
+        val dataReadTypes = setOf(
+            "phone_health",
+            "read_notifications",
+            "read_notes",
+            "read_reminders",
+            "morning_briefing",
+            "recall_memory",
+            "expense_summary",
+            "track_habit"
+        )
+        val containsDataRead = plan.actions.any { it.type in dataReadTypes }
+
+        val finalSpoken = when {
+            containsDataRead -> {
+                val prefix = profileManager.load().greetingPrefix
+                val combined = results.joinToString(" ") { r ->
+                    if (prefix.isNotBlank()) r.spokenText.removePrefix("$prefix, ").trim() else r.spokenText
+                }
+                profileManager.formatReply(combined)
+            }
+            failed != null -> {
+                "${plan.spokenReply} ${failed.spokenText.removePrefix("${profileManager.load().greetingPrefix}, ").trim()}"
+            }
+            else -> plan.spokenReply
+        }
+
+        if (finalSpoken.isNotBlank()) lastSpokenResponse = finalSpoken
+
+        return JarvisActionOutput(
+            spokenText = finalSpoken,
+            statusBadge = plan.statusBadge.ifBlank { results.last().statusBadge },
+            success = results.all { it.success },
+            autoListenFollowUp = plan.needsFollowUpMic,
+            quickReplies = if (plan.quickReplies.isNotEmpty()) plan.quickReplies else results.last().quickReplies
+        )
+    }
+
+    private fun executeSingleAiAction(action: AiPlannedAction, resolvedYoutubeUrl: String?): JarvisActionOutput {
+        return when (action.type) {
+            "call" -> {
+                val simPart = when (action.simHint.lowercase(Locale.ROOT)) {
+                    "sim1", "1", "personal" -> " sim 1"
+                    "sim2", "2", "office" -> " sim 2"
+                    else -> ""
+                }
+                val spkPart = if (action.speakerphone) " on speaker" else ""
+                val cmd = "call ${action.target}$simPart$spkPart".trim()
+                handleCall(cmd, cmd.lowercase(Locale.ROOT))
+            }
+            "redial" -> {
+                tryHandleRedialOrCallback("redial") ?: fail("Pichla number call log me nahi mila.", "Redial")
+            }
+            "whatsapp" -> {
+                val msg = action.message.ifBlank { "Hello" }
+                handleWhatsApp("whatsapp ${action.target} $msg".trim())
+            }
+            "sms" -> {
+                val msg = action.message.ifBlank { "Hello" }
+                handleSms("sms ${action.target} $msg".trim())
+            }
+            "email" -> {
+                val emailAddress = if (action.target.contains("@")) {
+                    action.target
+                } else if (action.target.isNotBlank()) {
+                    findEmailByContactName(action.target)
+                } else {
+                    null
+                }
+                val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${emailAddress.orEmpty()}")).apply {
+                    if (action.subject.isNotBlank()) putExtra(Intent.EXTRA_SUBJECT, action.subject)
+                    if (action.message.isNotBlank()) putExtra(Intent.EXTRA_TEXT, action.message)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching {
+                    context.startActivity(intent)
+                    ok("Email compose screen khol di hai.", "AI · Email")
+                }.getOrElse {
+                    fail("Email app open nahi ho paya.", "Email Error")
+                }
+            }
+            "open_app" -> handleOpenApp("open ${action.appName.lowercase(Locale.ROOT)}")
+            "play_music" -> {
+                val wantsOffline = action.source.equals("offline", ignoreCase = true) || !isNetworkAvailable()
+                val query = action.query.trim()
+                val mood = action.mood.trim()
+                val label = query.ifBlank { mood.ifBlank { "Music" } }
+                if (wantsOffline) {
+                    playOfflineSongOrFallback(query = query.ifBlank { null }, moodHint = mood.ifBlank { null })
+                } else if (!resolvedYoutubeUrl.isNullOrBlank()) {
+                    launchResolvedYouTubeOrSearch(label, resolvedYoutubeUrl)
+                } else {
+                    val searchTerm = query.ifBlank {
+                        detectHindiMoodQuery(mood.lowercase(Locale.ROOT))?.second ?: mood.ifBlank { "latest hindi songs" }
+                    }
+                    launchYouTubeSearch(searchTerm, label)
+                }
+            }
+            "media_control" -> {
+                val cmd = when (action.mode.lowercase(Locale.ROOT)) {
+                    "pause", "stop" -> "pause music"
+                    "next" -> "next song"
+                    "previous", "prev" -> "previous song"
+                    "volume_up" -> "volume up"
+                    "volume_down" -> "volume down"
+                    else -> "play music"
+                }
+                handleMediaControl(cmd, cmd)
+            }
+            "video_record" -> {
+                if (action.enabled == false) {
+                    val stopped = JarvisVideoRecorderActivity.stopActive(context)
+                    if (stopped) ok("Video recording stop aur save kar di hai.", "Video Saved")
+                    else ok("Abhi koi active video recording nahi chal rahi thi.", "No Active REC")
+                } else {
+                    handleVideoRecord(if (action.frontCamera) "front video record" else "video record")
+                }
+            }
+            "selfie_or_photo" -> handleSelfieOrPhoto(if (action.frontCamera) "selfie" else "photo lo")
+            "audio_record" -> handleAudioRecord()
+            "torch" -> {
+                val r = hardwareController.setFlashlight(action.enabled ?: true)
+                JarvisActionOutput(profileManager.formatReply(r.spokenText), r.statusBadge, r.success)
+            }
+            "dnd" -> {
+                val r = hardwareController.setDoNotDisturb(action.enabled ?: true)
+                JarvisActionOutput(profileManager.formatReply(r.spokenText), r.statusBadge, r.success)
+            }
+            "ringer" -> {
+                val ringerMode = when (action.mode.lowercase(Locale.ROOT)) {
+                    "vibrate" -> AudioManager.RINGER_MODE_VIBRATE
+                    "normal", "ring" -> AudioManager.RINGER_MODE_NORMAL
+                    else -> AudioManager.RINGER_MODE_SILENT
+                }
+                val r = hardwareController.setRingerMode(ringerMode)
+                JarvisActionOutput(profileManager.formatReply(r.spokenText), r.statusBadge, r.success)
+            }
+            "brightness" -> {
+                val pct = action.percent ?: when (action.mode.lowercase(Locale.ROOT)) {
+                    "low", "dim" -> 22
+                    "high", "full", "max" -> 100
+                    else -> 60
+                }
+                val r = hardwareController.setBrightnessPercent(pct.coerceIn(10, 100))
+                JarvisActionOutput(profileManager.formatReply(r.spokenText), r.statusBadge, r.success)
+            }
+            "volume" -> {
+                val r = when (action.mode.lowercase(Locale.ROOT)) {
+                    "mute" -> hardwareController.setMuteState(true)
+                    "unmute" -> hardwareController.setMuteState(false)
+                    "max", "full" -> hardwareController.setMediaVolumePercent(100)
+                    "up" -> {
+                        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                        return ok("Volume badha diya hai.", "Volume Up")
+                    }
+                    "down" -> {
+                        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                        return ok("Volume kam kar diya hai.", "Volume Down")
+                    }
+                    else -> hardwareController.setMediaVolumePercent((action.percent ?: 60).coerceIn(0, 100))
+                }
+                JarvisActionOutput(profileManager.formatReply(r.spokenText), r.statusBadge, r.success)
+            }
+            "auto_rotate" -> {
+                val r = hardwareController.setAutoRotate(action.enabled ?: true)
+                JarvisActionOutput(profileManager.formatReply(r.spokenText), r.statusBadge, r.success)
+            }
+            "open_settings" -> {
+                val r = when (action.panel.lowercase(Locale.ROOT)) {
+                    "wifi", "wi-fi" -> hardwareController.openWifiPanel(action.enabled == false)
+                    "bluetooth" -> hardwareController.openBluetoothSettings()
+                    "hotspot" -> hardwareController.openSystemSettingsPanel(Settings.ACTION_WIRELESS_SETTINGS, "Hotspot settings khol di hain.", "Hotspot")
+                    "location", "gps" -> hardwareController.openSystemSettingsPanel(Settings.ACTION_LOCATION_SOURCE_SETTINGS, "Location settings khol di hain.", "Location")
+                    "airplane", "flight" -> hardwareController.openSystemSettingsPanel(Settings.ACTION_AIRPLANE_MODE_SETTINGS, "Airplane Mode settings khol di hain.", "Airplane")
+                    "battery" -> hardwareController.openSystemSettingsPanel(Settings.ACTION_BATTERY_SAVER_SETTINGS, "Battery settings khol di hain.", "Battery")
+                    "display" -> hardwareController.openSystemSettingsPanel(Settings.ACTION_DISPLAY_SETTINGS, "Display settings khol di hain.", "Display")
+                    "sound" -> hardwareController.openSystemSettingsPanel(Settings.ACTION_SOUND_SETTINGS, "Sound settings khol di hain.", "Sound")
+                    else -> hardwareController.openSystemSettingsPanel(Settings.ACTION_SETTINGS, "Settings khol di hain.", "Settings")
+                }
+                JarvisActionOutput(profileManager.formatReply(r.spokenText), r.statusBadge, r.success)
+            }
+            "phone_health" -> {
+                val r = hardwareController.readPhoneHealthSummary()
+                JarvisActionOutput(profileManager.formatReply(r.spokenText), r.statusBadge, r.success)
+            }
+            "set_alarm" -> {
+                val hour = (action.hour24 ?: 7).coerceIn(0, 23)
+                val minute = (action.minute ?: 0).coerceIn(0, 59)
+                val label = action.label.ifBlank { "Jarvis Alarm" }
+                val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                    putExtra(AlarmClock.EXTRA_HOUR, hour)
+                    putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                    putExtra(AlarmClock.EXTRA_MESSAGE, label)
+                    putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching {
+                    context.startActivity(intent)
+                    val formatted = String.format(Locale.US, "%02d:%02d", hour, minute)
+                    ok("$formatted ka alarm ($label) set kar diya hai.", "Alarm $formatted")
+                }.getOrElse { fail("Alarm set nahi ho paya.", "Alarm Error") }
+            }
+            "set_timer" -> {
+                val secs = (action.seconds ?: 300).coerceAtLeast(5)
+                val label = action.label.ifBlank { "Jarvis Timer" }
+                val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                    putExtra(AlarmClock.EXTRA_LENGTH, secs)
+                    putExtra(AlarmClock.EXTRA_MESSAGE, label)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching {
+                    context.startActivity(intent)
+                    ok("Timer set kar diya hai.", "Timer Set")
+                }.getOrElse { fail("Timer open nahi ho paya.", "Timer Error") }
+            }
+            "add_reminder" -> {
+                val text = listOf(action.message, action.label).filter { it.isNotBlank() }.joinToString(" — ")
+                if (text.isBlank()) fail("Reminder ke liye details nahi mili.", "Need Reminder")
+                else {
+                    val current = getSavedReminders().toMutableList()
+                    current.add(0, text)
+                    remindersPrefs.edit().putString("items", current.take(15).joinToString("||")).apply()
+                    ok("Reminder save kar diya: $text", "Reminder Saved")
+                }
+            }
+            "read_reminders" -> handleReminder("show reminders", "show reminders")
+            "add_note" -> {
+                val content = action.message.ifBlank { action.label }.trim()
+                val cat = action.category.lowercase(Locale.ROOT).takeIf { it in listOf("shopping", "todo", "note") } ?: "note"
+                if (content.isBlank()) fail("Note ka text nahi mila.", "Need Note")
+                else {
+                    productivityStore.addNote(content, cat)
+                    ok("Note save kar diya: $content", "Note Saved")
+                }
+            }
+            "read_notes" -> {
+                val cat = action.category.lowercase(Locale.ROOT).takeIf { it in listOf("shopping", "todo", "note") }
+                val items = productivityStore.loadNotes(cat)
+                if (items.isEmpty()) ok("Abhi koi saved note nahi hai.", "0 Notes")
+                else ok("Aapki list me ${items.size} items hain: ${items.take(5).joinToString(", ") { it.content }}.", "${items.size} Notes")
+            }
+            "clear_notes" -> {
+                val cat = action.category.lowercase(Locale.ROOT).takeIf { it in listOf("shopping", "todo", "note") }
+                productivityStore.clearNotes(cat)
+                ok("Saved notes clear kar diye hain.", "Notes Cleared")
+            }
+            "navigate" -> {
+                val q = action.query.ifBlank { action.target }.trim()
+                if (q.isBlank()) fail("Kahan jaana hai wo jagah nahi mili.", "Need Place")
+                else if (action.nearby) {
+                    val launched = productivityStore.launchNearbyPlacesSearch(q)
+                    if (launched) ok("Google Maps par paas me $q dikha raha hoon.", "Nearby: $q")
+                    else fail("Google Maps open nahi ho paya.", "Maps Error")
+                } else {
+                    val launched = productivityStore.launchGoogleMapsNavigation(q)
+                    if (launched) ok("Google Maps par $q ka rasta khol raha hoon.", "Maps · $q")
+                    else fail("Google Maps open nahi ho paya.", "Maps Error")
+                }
+            }
+            "web_search" -> {
+                val q = action.query.trim()
+                if (q.isBlank()) fail("Kya search karna hai?", "Need Query")
+                else {
+                    val enc = URLEncoder.encode(q, "UTF-8")
+                    when (action.platform.lowercase(Locale.ROOT)) {
+                        "amazon" -> {
+                            openUrlSafe("https://www.amazon.in/s?k=$enc")
+                            ok("Amazon par $q search kar raha hoon.", "Amazon")
+                        }
+                        "flipkart" -> {
+                            openUrlSafe("https://www.flipkart.com/search?q=$enc")
+                            ok("Flipkart par $q search kar raha hoon.", "Flipkart")
+                        }
+                        "playstore" -> {
+                            val okPlay = runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=${Uri.encode(q)}&c=apps")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                true
+                            }.getOrDefault(false)
+                            if (!okPlay) openUrlSafe("https://play.google.com/store/search?q=$enc&c=apps")
+                            ok("Play Store par $q khol raha hoon.", "Play Store")
+                        }
+                        "youtube" -> {
+                            openUrlSafe("https://www.youtube.com/results?search_query=$enc", preferredPkg = "com.google.android.youtube")
+                            ok("YouTube par $q search kar raha hoon.", "YouTube")
+                        }
+                        else -> {
+                            openUrlSafe("https://www.google.com/search?q=$enc")
+                            ok("Google par $q search kar raha hoon.", "Google Search")
+                        }
+                    }
+                }
+            }
+            "read_notifications" -> {
+                val filterWord = when (action.category.lowercase(Locale.ROOT)) {
+                    "gmail", "email", "mail" -> "read mail"
+                    "whatsapp" -> "read whatsapp"
+                    "sms" -> "read sms"
+                    else -> "read notifications"
+                }
+                handleReadInbox(filterWord)
+            }
+            "reply_notification" -> {
+                val body = action.message.trim()
+                if (body.isBlank()) fail("Reply text nahi mila.", "Need Reply")
+                else handleNotificationReply("${action.target} ko reply karo $body", "${action.target} ko reply karo $body".lowercase(Locale.ROOT))
+            }
+            "morning_briefing" -> handleMorningBriefing()
+            "clipboard_copy" -> {
+                val text = action.message.ifBlank { action.query }.trim()
+                if (text.isBlank()) fail("Copy karne ke liye text nahi mila.", "Copy Error")
+                else {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("Jarvis Copy", text))
+                    ok("Clipboard me copy kar diya hai.", "Copied")
+                }
+            }
+            "share_text" -> {
+                val text = action.message.ifBlank { action.query }.trim()
+                if (text.isBlank()) fail("Share karne ke liye text nahi mila.", "Share Error")
+                else {
+                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, text)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching { context.startActivity(Intent.createChooser(sendIntent, "Share via Jarvis").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                    ok("Share options khol diye hain.", "Share")
+                }
+            }
+            "smart_routine" -> {
+                val r = action.routine.lowercase(Locale.ROOT)
+                when (r) {
+                    "sleep", "night", "bedtime" -> {
+                        hardwareController.setDoNotDisturb(true)
+                        hardwareController.setBrightnessPercent(15)
+                        hardwareController.setFlashlight(false)
+                        ok("Sleep mode ON kar diya — DND active, brightness dim aur torch off.", "Sleep Mode")
+                    }
+                    "office", "meeting", "work" -> {
+                        hardwareController.setRingerMode(AudioManager.RINGER_MODE_VIBRATE)
+                        hardwareController.setDoNotDisturb(true)
+                        ok("Office mode ON — phone vibrate aur DND active kar diya.", "Office Mode")
+                    }
+                    "driving", "car" -> {
+                        hardwareController.setRingerMode(AudioManager.RINGER_MODE_NORMAL)
+                        hardwareController.setMediaVolumePercent(85)
+                        ok("Driving mode ON — volume 85% aur hands-free mode ready hai.", "Driving Mode")
+                    }
+                    "gym", "workout" -> {
+                        hardwareController.setMediaVolumePercent(90)
+                        launchYouTubeSearch("hindi motivational workout gym songs", "Workout Hindi")
+                    }
+                    "study", "focus" -> {
+                        hardwareController.setDoNotDisturb(true)
+                        hardwareController.setRingerMode(AudioManager.RINGER_MODE_SILENT)
+                        ok("Study focus mode ON — DND aur silent mode active kar diya.", "Study Mode")
+                    }
+                    else -> ok("Routine execute kar diya hai.", "Routine")
+                }
+            }
+            "emergency_sos" -> tryHandleEmergencySos("emergency sos") ?: ok("Emergency dialer open kar diya hai.", "Emergency SOS")
+            "camera_vision" -> JarvisActionOutput(
+                spokenText = profileManager.formatReply("Camera khol raha hoon — photo click karein, main dekh kar bataunga."),
+                statusBadge = "AI · Camera Vision",
+                success = true,
+                requestsCameraVision = true,
+                visionPrompt = action.query.ifBlank { "Is photo mein kya hai? Clearly samjhao." }
+            )
+            "remember_fact" -> {
+                val fact = action.message.ifBlank { action.query }.trim()
+                if (fact.isBlank()) fail("Yaad rakhne ke liye baat nahi mili.", "Need Fact")
+                else {
+                    val saved = vault.rememberFact(action.label, fact, action.category)
+                    ok("Hamesha ke liye yaad rakh liya: ${saved.fact}.", "Memory Saved")
+                }
+            }
+            "recall_memory" -> {
+                val matches = vault.recallMemories(action.query)
+                if (matches.isEmpty()) ok("Is baare me koi saved memory nahi mili.", "No Memory")
+                else ok("Mujhe yaad hai: ${matches.take(3).joinToString(". ") { it.fact }}.", "Memory Recalled")
+            }
+            "forget_memory" -> {
+                val removed = vault.forgetMemory(action.query.ifBlank { action.label })
+                if (removed != null) ok("\"${removed.key}\" memory se hata diya hai.", "Memory Deleted")
+                else ok("Hataane ke liye koi matching memory nahi mili.", "Not Found")
+            }
+            "schedule_reminder" -> {
+                val title = action.message.ifBlank { action.label }.trim()
+                if (title.isBlank()) fail("Reminder me kya yaad dilana hai?", "Need Title")
+                else {
+                    val dueMs = vault.computeDueTimeMs(action.delayMinutes, action.hour24, action.minute)
+                    vault.scheduleSpeakingReminder(title, dueMs)
+                    val timeLabel = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(dueMs))
+                    ok("$timeLabel par main aapko bolkar yaad dila dunga: $title.", "Speaking Reminder")
+                }
+            }
+            "translate" -> JarvisActionOutput(
+                spokenText = profileManager.formatReply("Translate kar raha hoon..."),
+                statusBadge = "AI · Translator",
+                success = true,
+                requestsTranslationText = action.message.ifBlank { action.query },
+                requestsTranslationTargetLang = action.targetLanguage.ifBlank { action.target.ifBlank { "English" } }
+            )
+            "log_expense" -> {
+                val amt = action.amount ?: 0.0
+                if (amt <= 0.0) fail("Kharcha kitne rupaye ka hai, number boliye.", "Need Amount")
+                else {
+                    val entry = vault.logExpense(amt, action.category, action.message.ifBlank { action.label })
+                    val amtStr = if (entry.amount % 1.0 == 0.0) entry.amount.toInt().toString() else String.format(Locale.US, "%.2f", entry.amount)
+                    ok("$amtStr rupaye (${entry.note}) aapke ${entry.category} kharche me note kar liye hain.", "Expense ₹$amtStr")
+                }
+            }
+            "expense_summary" -> {
+                val summary = vault.summarizeExpenses(action.mode.ifBlank { "month" })
+                ok(summary, "Expense Summary")
+            }
+            "track_habit" -> {
+                val mode = action.mode.lowercase(Locale.ROOT)
+                val habitName = action.label.ifBlank { action.message }.trim()
+                when (mode) {
+                    "done", "complete" -> {
+                        val h = vault.markHabitDone(habitName.ifBlank { "Daily Habit" })
+                        ok("Shabash! \"${h.name}\" aaj ke liye complete mark kar diya — streak ab ${h.streak} din hai.", "Streak ${h.streak}d")
+                    }
+                    "add", "create" -> {
+                        val h = vault.addHabit(habitName.ifBlank { "Daily Habit" })
+                        ok("\"${h.name}\" ko aapki daily habits list me add kar diya hai.", "Habit Added")
+                    }
+                    else -> ok(vault.habitStatusSummary(), "Daily Habits")
+                }
+            }
+            "draft_message" -> {
+                val channel = action.category.lowercase(Locale.ROOT).takeIf { it in setOf("email", "whatsapp", "sms") } ?: "whatsapp"
+                val draftBody = action.message.trim()
+                if (draftBody.isBlank()) {
+                    fail("Draft banane ke liye message details nahi mili.", "Draft Error")
+                } else {
+                    pendingPrompt = PendingPrompt.AwaitingDraftConfirm(
+                        channel = channel,
+                        target = action.target,
+                        subject = action.subject,
+                        message = draftBody
+                    )
+                    JarvisActionOutput(
+                        spokenText = profileManager.formatReply("Maine ${action.target.ifBlank { channel }} ke liye draft bana diya hai: \"$draftBody\". Kya main yeh bhej doon?"),
+                        statusBadge = "Confirm Draft · ${channel.uppercase(Locale.ROOT)}",
+                        success = true,
+                        autoListenFollowUp = true,
+                        quickReplies = listOf("Haan bhej do", "Cancel karo")
+                    )
+                }
+            }
+            else -> ok("", "AI · Assistant")
+        }
     }
 
     fun execute(rawUtterance: String, allowCustomRules: Boolean = true): JarvisActionOutput {
@@ -109,9 +713,13 @@ class JarvisCommandEngine(
                 when (activePrompt) {
                     is PendingPrompt.AwaitingSim -> return resolveSimReply(activePrompt, lowerReply)
                     is PendingPrompt.AwaitingMusicMood -> return resolveMusicMoodReply(activePrompt, cleaned, lowerReply)
+                    is PendingPrompt.AwaitingDraftConfirm -> return resolveDraftConfirmReply(activePrompt, lowerReply)
                 }
             }
         }
+
+        // Offline Personal Vault commands (Long-Term Memory, Expenses, Habits, Speaking Reminders & Camera Vision trigger)
+        tryHandleOfflineVault(cleaned, cleaned.lowercase(Locale.ROOT))?.let { return it }
 
         if (allowCustomRules) {
             val customMatch = customTriggerStore.match(cleaned)
@@ -1868,6 +2476,152 @@ class JarvisCommandEngine(
     private fun getSavedReminders(): List<String> {
         val raw = remindersPrefs.getString("items", "").orEmpty()
         return if (raw.isBlank()) emptyList() else raw.split("||").filter { it.isNotBlank() }
+    }
+
+    private fun resolveDraftConfirmReply(
+        prompt: PendingPrompt.AwaitingDraftConfirm,
+        lowerReply: String
+    ): JarvisActionOutput {
+        val wantsSend = Regex("\\b(haan|ha|han|yes|bhej|bhejo|send|ok|okay|theek|thik|kar\\s*do|confirm|done)\\b")
+            .containsMatchIn(lowerReply)
+        val wantsCancel = Regex("\\b(nahi|na|no|cancel|mat\\s+bhejo|band|chhodo|rehne\\s+do|stop)\\b")
+            .containsMatchIn(lowerReply)
+
+        if (wantsCancel) {
+            pendingPrompt = null
+            return ok("Theek hai, draft cancel kar diya hai.", "Draft Cancelled")
+        }
+        if (!wantsSend) {
+            return JarvisActionOutput(
+                spokenText = profileManager.formatReply("Kya main yeh draft ${prompt.target.ifBlank { prompt.channel }} ko bhej doon? 'Haan bhej do' ya 'Cancel' boliye."),
+                statusBadge = "Confirm Draft",
+                success = true,
+                autoListenFollowUp = true,
+                quickReplies = listOf("Haan bhej do", "Cancel karo")
+            )
+        }
+
+        pendingPrompt = null
+        return when (prompt.channel.lowercase(Locale.ROOT)) {
+            "email" -> {
+                val emailAddress = if (prompt.target.contains("@")) {
+                    prompt.target
+                } else if (prompt.target.isNotBlank()) {
+                    findEmailByContactName(prompt.target)
+                } else {
+                    null
+                }
+                val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${emailAddress.orEmpty()}")).apply {
+                    if (prompt.subject.isNotBlank()) putExtra(Intent.EXTRA_SUBJECT, prompt.subject)
+                    putExtra(Intent.EXTRA_TEXT, prompt.message)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching {
+                    context.startActivity(intent)
+                    ok("${prompt.target.ifBlank { "Email" }} ke liye draft Gmail me ready kar diya hai.", "Email Ready")
+                }.getOrElse {
+                    fail("Email app open nahi ho paya.", "Email Error")
+                }
+            }
+            "sms" -> handleSms("sms ${prompt.target} ${prompt.message}".trim())
+            else -> handleWhatsApp("whatsapp ${prompt.target} ${prompt.message}".trim())
+        }
+    }
+
+    private fun tryHandleOfflineVault(cleaned: String, lower: String): JarvisActionOutput? {
+        // 1. Camera Vision trigger ("Camera se dekh kar batao", "Photo dekh kar batao", "Is bill/dawai ko padho")
+        if (Regex("\\b(dekh\\s+kar\\s+batao|camera\\s+vision|photo\\s+se\\s+batao|what\\s+is\\s+in\\s+front|identify\\s+this|scan\\s+this)\\b").containsMatchIn(lower)) {
+            return JarvisActionOutput(
+                spokenText = profileManager.formatReply("Camera khol raha hoon — photo click karein, main dekh kar bataunga."),
+                statusBadge = "Camera Vision",
+                success = true,
+                requestsCameraVision = true,
+                visionPrompt = cleaned
+            )
+        }
+
+        // 2. Long-Term Memory Save ("Hamesha yaad rakhna ...", "Remember that ...")
+        val rememberMatch = Regex(
+            "(?:hamesha\\s+yaad\\s+rakhna|yaad\\s+rakhna|yaad\\s+rakho|remember\\s+that|save\\s+to\\s+memory)\\s*(?:ki|that|:)?\\s*(.+)",
+            RegexOption.IGNORE_CASE
+        ).find(cleaned)
+        if (rememberMatch != null) {
+            val fact = rememberMatch.groupValues.getOrNull(1)?.trim().orEmpty()
+            if (fact.length >= 3) {
+                val saved = vault.rememberFact("", fact, "personal")
+                return ok("Hamesha ke liye yaad rakh liya: ${saved.fact}.", "Memory Saved")
+            }
+        }
+
+        // 3. Long-Term Memory Recall ("Meri memories dikhao", "Kya yaad hai")
+        if (Regex("\\b(meri\\s+memor(?:y|ies)|saved\\s+memor(?:y|ies)|kya\\s+yaad\\s+hai|show\\s+my\\s+memories)\\b").containsMatchIn(lower)) {
+            val all = vault.recallMemories("")
+            return if (all.isEmpty()) {
+                ok("Abhi koi personal memory save nahi hai. Boliye: 'Yaad rakhna meri bike number...'", "0 Memories")
+            } else {
+                ok("Mujhe yeh yaad hai: ${all.take(4).joinToString(". ") { it.fact }}.", "${all.size} Memories")
+            }
+        }
+
+        // 4. Voice Expense Logging ("Aaj 250 rupaye khana par kharch kiye", "Spent 450 on petrol")
+        val expHi = Regex("(?:aaj\\s+)?(?:rs\\.?|₹)?\\s*(\\d+(?:\\.\\d+)?)\\s*(?:rupaye|rupees|rs\\.?|₹)?\\s+(?:ka|ke|ki|par|pe|mein|me)?\\s*(.+?)\\s*(?:kharch|kharcha|spent|lag\\s+gaye|diye|paid)", RegexOption.IGNORE_CASE).find(cleaned)
+        val expEn = Regex("(?:spent|paid|expense|kharch\\s+kiye?)\\s+(?:rs\\.?|₹)?\\s*(\\d+(?:\\.\\d+)?)\\s*(?:rupaye|rupees|rs\\.?|₹)?\\s*(?:on|for|ka|ke|par|pe)?\\s*(.*)", RegexOption.IGNORE_CASE).find(cleaned)
+        val expMatch = expHi ?: expEn
+        if (expMatch != null && Regex("\\b(kharch|kharcha|spent|paid|expense|rupaye|rupees|₹)\\b").containsMatchIn(lower)) {
+            val amt = expMatch.groupValues.getOrNull(1)?.toDoubleOrNull() ?: 0.0
+            val noteRaw = expMatch.groupValues.getOrNull(2)?.trim().orEmpty()
+            if (amt > 0.0) {
+                val cat = when {
+                    Regex("food|khana|chai|coffee|lunch|dinner|breakfast|swiggy|zomato|snack|sabzi", RegexOption.IGNORE_CASE).containsMatchIn(noteRaw) -> "food"
+                    Regex("petrol|diesel|auto|cab|uber|ola|metro|bus|train|ticket|travel|fuel", RegexOption.IGNORE_CASE).containsMatchIn(noteRaw) -> "travel"
+                    Regex("bill|electricity|bijli|recharge|wifi|rent|gas|water", RegexOption.IGNORE_CASE).containsMatchIn(noteRaw) -> "bills"
+                    Regex("shop|kapde|shoes|amazon|flipkart|mall|gift", RegexOption.IGNORE_CASE).containsMatchIn(noteRaw) -> "shopping"
+                    Regex("medicine|dawai|doctor|hospital|gym|health", RegexOption.IGNORE_CASE).containsMatchIn(noteRaw) -> "health"
+                    else -> "other"
+                }
+                val entry = vault.logExpense(amt, cat, noteRaw.ifBlank { cat })
+                val amtStr = if (entry.amount % 1.0 == 0.0) entry.amount.toInt().toString() else String.format(Locale.US, "%.2f", entry.amount)
+                return ok("$amtStr rupaye (${entry.note}) aapke ${entry.category} kharche me note kar liye hain.", "Expense ₹$amtStr")
+            }
+        }
+
+        // 5. Expense Summary ("Aaj ka kharcha batao", "Is mahine kitna kharch hua")
+        if (Regex("\\b(kharcha\\s+batao|kitna\\s+kharch|expense\\s+summary|total\\s+spent|how\\s+much\\s+did\\s+i\\s+spend)\\b").containsMatchIn(lower)) {
+            val scope = when {
+                lower.contains("aaj") || lower.contains("today") -> "today"
+                lower.contains("all") || lower.contains("total") || lower.contains("saara") -> "all"
+                else -> "month"
+            }
+            return ok(vault.summarizeExpenses(scope), "Expense Summary")
+        }
+
+        // 6. Daily Habit Tracker ("Workout habit done", "Meri habits batao")
+        if (Regex("\\b(habits?\\s+batao|my\\s+habits|streak\\s+batao|habit\\s+status)\\b").containsMatchIn(lower)) {
+            return ok(vault.habitStatusSummary(), "Daily Habits")
+        }
+        val habitDoneMatch = Regex("(.+?)\\s+(?:habit\\s+)?(?:done|complete|ho\\s+gaya|kar\\s+liya)\\b", RegexOption.IGNORE_CASE).find(cleaned)
+        if (habitDoneMatch != null && Regex("\\b(habit|workout|gym|meditation|reading|walk|running|paani|water|study)\\b").containsMatchIn(lower)) {
+            val name = habitDoneMatch.groupValues.getOrNull(1)?.replace(Regex("\\b(aaj|mera|meri|my|today)\\b", RegexOption.IGNORE_CASE), "")?.trim().orEmpty()
+            if (name.isNotBlank()) {
+                val h = vault.markHabitDone(name)
+                return ok("Shabash! \"${h.name}\" aaj ke liye complete mark kar diya — streak ab ${h.streak} din hai.", "Streak ${h.streak}d")
+            }
+        }
+
+        // 7. Exact-Time Speaking Reminder ("10 minute baad yaad dilana pani peena hai")
+        val speakRemMin = Regex("(\\d+)\\s*(?:min|minute|minutes)\\s*(?:baad|later|mein|me)?\\s*(?:yaad\\s+dilana|remind\\s+me|bol\\s+dena)\\s*(?:ki|to|about|:)?\\s*(.+)", RegexOption.IGNORE_CASE).find(cleaned)
+        if (speakRemMin != null) {
+            val mins = speakRemMin.groupValues.getOrNull(1)?.toIntOrNull()?.coerceIn(1, 1440) ?: 10
+            val title = speakRemMin.groupValues.getOrNull(2)?.trim().orEmpty()
+            if (title.isNotBlank()) {
+                val dueMs = vault.computeDueTimeMs(delayMinutes = mins, hour24 = null, minute = null)
+                vault.scheduleSpeakingReminder(title, dueMs)
+                val timeLabel = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(dueMs))
+                return ok("$timeLabel par main aapko bolkar yaad dila dunga: $title.", "Speaking Reminder")
+            }
+        }
+
+        return null
     }
 
     private fun ok(body: String, badge: String): JarvisActionOutput =

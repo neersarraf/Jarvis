@@ -233,6 +233,21 @@ export function verifySpeakerAccess(
 
   // If live microphone acoustic embedding was captured, run real cosine similarity verification.
   if (liveVector && liveVector.length === profile.ownerVoiceprint.length) {
+    const liveMag = Math.sqrt(liveVector.reduce((acc, v) => acc + v * v, 0));
+    if (liveMag < 1e-4) {
+      return {
+        allowed: false,
+        similarityScore: 0,
+        threshold,
+        spokenRejection: 'Koi clear awaaz nahi suni (0%). Mic ke paas clear boliye.',
+        step: {
+          stage: 'Owner Voice Match',
+          outcome: 'blocked',
+          detail: 'No speech detected in live mic audio (0% score). Command ignored.',
+        },
+      };
+    }
+
     const score = cosineSimilarity(profile.ownerVoiceprint, normalizeVector(liveVector));
     const pct = Math.round(score * 100);
     const reqPct = Math.round(threshold * 100);

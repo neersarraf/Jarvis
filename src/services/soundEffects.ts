@@ -114,8 +114,9 @@ export async function captureMicrophoneVoiceVector(
   source.connect(analyser);
 
   const freqBins = new Uint8Array(analyser.frequencyBinCount);
-  const bandSums = new Array<number>(16).fill(0);
+  const logBandSums = new Array<number>(20).fill(0);
   let activeFrames = 0;
+  let peakLevel = 0;
 
   return new Promise<number[]>((resolve, reject) => {
     const startTime = performance.now();
@@ -124,24 +125,31 @@ export async function captureMicrophoneVoiceVector(
     const sampleFrame = () => {
       analyser.getByteFrequencyData(freqBins);
 
-      // Focus on human speech spectrum (roughly bins 2..98 -> ~180Hz to ~4.5kHz)
+      // Focus on human speech spectrum (bins 2..102 -> ~180Hz to ~4.7kHz)
       const startBin = 2;
-      const binsPerBand = 6;
+      const binsPerBand = 5;
+      const frameBands = new Array<number>(20).fill(0);
       let frameEnergy = 0;
 
-      for (let b = 0; b < 16; b++) {
+      for (let b = 0; b < 20; b++) {
         let bandVal = 0;
         for (let k = 0; k < binsPerBand; k++) {
           bandVal += freqBins[startBin + b * binsPerBand + k] ?? 0;
         }
         const avgBand = bandVal / (binsPerBand * 255);
+        frameBands[b] = avgBand;
         frameEnergy += avgBand;
-        bandSums[b] += avgBand;
       }
 
-      const normalizedLevel = Math.min(1, (frameEnergy / 16) * 2.4);
-      if (normalizedLevel > 0.03) {
+      const normalizedLevel = Math.min(1, (frameEnergy / 20) * 2.4);
+      if (normalizedLevel > peakLevel) peakLevel = normalizedLevel;
+
+      // Only accumulate frames with genuine speech energy above ambient room floor
+      if (normalizedLevel > 0.085) {
         activeFrames++;
+        for (let b = 0; b < 20; b++) {
+          logBandSums[b] += Math.log(frameBands[b] + 1e-4);
+        }
       }
       onLevel?.(normalizedLevel);
 
@@ -151,12 +159,25 @@ export async function captureMicrophoneVoiceVector(
         stream.getTracks().forEach((t) => t.stop());
         onLevel?.(0);
 
-        if (activeFrames < 3) {
-          reject(new Error('Voice was too quiet. Speak clearly closer to the mic and try again.'));
+        if (activeFrames < 8 || peakLevel < 0.14) {
+          reject(new Error('Koi clear voice nahi suni (0%). Mic ke paas clear bolkar dobara try karein.'));
           return;
         }
 
-        resolve(normalizeVector(bandSums));
+        // Convert averaged log-spectrum into 16 zero-mean SIGNED DCT-II cepstral coefficients (c1..c16)
+        // so silence/different speakers never collapse into a 90% positive-orthant cluster.
+        const avgLog = logBandSums.map((s) => s / activeFrames);
+        const cepstra = new Array<number>(16).fill(0);
+        for (let c = 1; c <= 16; c++) {
+          let sum = 0;
+          for (let m = 0; m < 20; m++) {
+            sum += avgLog[m] * Math.cos((Math.PI * c * (m + 0.5)) / 20);
+          }
+          // Sinusoidal liftering for vocal-tract formant sensitivity
+          cepstra[c - 1] = sum * (1 + 8 * Math.sin((Math.PI * c) / 16));
+        }
+
+        resolve(normalizeVector(cepstra));
         return;
       }
 

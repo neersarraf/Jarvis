@@ -79,6 +79,12 @@ test('rejects guest/unmatched voice when Owner Voice Lock is active and accepts 
   ]);
   assert.equal(liveMismatch.allowed, false);
   assert.equal(liveMismatch.step.outcome, 'blocked');
+
+  const silentVector = new Array<number>(16).fill(0);
+  const silentRes = verifySpeakerAccess(lockedOwnerProfile, silentVector);
+  assert.equal(silentRes.allowed, false);
+  assert.equal(silentRes.similarityScore, 0);
+  assert.equal(silentRes.step.outcome, 'blocked');
 });
 
 test('selects gender-appropriate browser speech voice for male and female assistant modes', () => {

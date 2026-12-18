@@ -179,7 +179,7 @@ class OfflineWakeSpotter(
                     val rms01 = (rms / 6500.0).toFloat().coerceIn(0f, 1f)
                     listener.onAudioLevel(rms01)
 
-                    val speechThreshold = (noiseFloor * 2.15).coerceIn(260.0, 2400.0)
+                    val speechThreshold = (noiseFloor * 2.35).coerceIn(380.0, 2600.0)
                     if (!inSpeech) {
                         noiseFloor = noiseFloor * 0.95 + rms * 0.05
                         if (rms > speechThreshold) {
@@ -244,7 +244,7 @@ class OfflineWakeSpotter(
                                 )
                                 val spPct = (match.speakerScore * 100f).toInt()
                                 val wkPct = (match.wakeScore * 100f).toInt()
-                                if (match.wakeMatched) {
+                                if (!match.noSpeechDetected && match.wakeMatched) {
                                     lastTriggerMs = now
                                     if (!cfg.ownerOnlyVoiceLock || match.speakerVerified) {
                                         verifiedTrigger = spPct to wkPct
