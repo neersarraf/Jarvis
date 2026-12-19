@@ -2410,10 +2410,6 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     updateMicLevel(level01)
                 }
 
-                override fun onMicLevel(level01: Float) {
-                    updateMicLevel(level01)
-                }
-
                 override fun onOutputTranscript(text: String) {
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) {
