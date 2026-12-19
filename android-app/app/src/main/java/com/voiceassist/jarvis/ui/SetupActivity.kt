@@ -2380,21 +2380,25 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         micStatusText.text = "Analyzing $fileName with Gemini 4..."
 
         uiScope.launch {
-            val bytes = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val bytes: ByteArray? = kotlinx.coroutines.withContext(Dispatchers.IO) {
                 runCatching {
                     contentResolver.openInputStream(uri)?.use { input ->
                         val out = ByteArrayOutputStream()
                         val buf = ByteArray(8192)
                         var total = 0
+                        var tooLarge = false
                         val maxBytes = 9 * 1024 * 1024 // 9MB safe limit
                         while (true) {
                             val r = input.read(buf)
                             if (r <= 0) break
                             total += r
-                            if (total > maxBytes) return@use null
+                            if (total > maxBytes) {
+                                tooLarge = true
+                                break
+                            }
                             out.write(buf, 0, r)
                         }
-                        out.toByteArray()
+                        if (tooLarge) null else out.toByteArray()
                     }
                 }.getOrNull()
             }
