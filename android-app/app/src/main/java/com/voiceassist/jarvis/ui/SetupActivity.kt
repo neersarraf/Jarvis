@@ -11,11 +11,13 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Base64
 import java.io.ByteArrayOutputStream
@@ -55,6 +57,8 @@ import com.voiceassist.jarvis.update.AppUpdateManager
 import com.voiceassist.jarvis.update.ReleaseManifest
 import com.voiceassist.jarvis.update.UpdateCheckResult
 import com.voiceassist.jarvis.voice.JarvisCloudBridge
+import com.voiceassist.jarvis.voice.JarvisLiveVoiceSession
+import com.voiceassist.jarvis.voice.JarvisNeuralAudioRecorder
 import com.voiceassist.jarvis.voice.JarvisWakeForegroundService
 import com.voiceassist.jarvis.voice.OfflineWakeSpotter
 import com.voiceassist.jarvis.voice.OwnerVoiceRecorder
@@ -65,15 +69,20 @@ import com.voiceassist.jarvis.voice.VoiceCaptureResult
 import com.voiceassist.jarvis.voice.VoiceGender
 import com.voiceassist.jarvis.voice.VoiceProfileConfig
 import com.voiceassist.jarvis.voice.VoiceProfileManager
+import android.text.InputType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
-    private enum class AppTab { JARVIS, VOICE_SETUP, PERMISSIONS, UPDATES }
+    private enum class AppTab { JARVIS, AI_SUITE, VOICE_SETUP, PERMISSIONS, UPDATES }
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -104,8 +113,15 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val tabButtons = mutableMapOf<AppTab, Button>()
     private val tabPanels = mutableMapOf<AppTab, View>()
 
+    private val neuralAudioRecorder = JarvisNeuralAudioRecorder()
+    private lateinit var liveVoiceSession: JarvisLiveVoiceSession
+    private var isNeuralMicRecording = false
+
     // Tab 1: Jarvis Console
     private lateinit var micButton: Button
+    private lateinit var liveCallBtn: Button
+    private lateinit var hdAiMicBtn: Button
+    private lateinit var liveTranslateBtn: Button
     private lateinit var wakeModeButton: Button
     private lateinit var micStatusText: TextView
     private lateinit var commandInput: EditText
@@ -118,7 +134,19 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val recentHistory = mutableListOf<Pair<String, String>>()
     private var lastSpokenReply: String = ""
 
-    // Tab 2: Voice Setup
+    // Tab 2: AI Suite (Vault, Routines, Translator, Notes)
+    private lateinit var suiteTranslateInput: EditText
+    private lateinit var suiteTranslateLangSpinner: Spinner
+    private lateinit var suiteTranslateOutput: TextView
+    private lateinit var suiteMemoriesList: LinearLayout
+    private lateinit var suiteRemindersList: LinearLayout
+    private lateinit var suiteExpenseSummaryText: TextView
+    private lateinit var suiteExpensesList: LinearLayout
+    private lateinit var suiteHabitsList: LinearLayout
+    private lateinit var suiteNotesList: LinearLayout
+    private lateinit var cloudHealthStatusText: TextView
+
+    // Tab 3: Voice Setup
     private lateinit var enrollmentStatusText: TextView
     private lateinit var enrollmentProgressBar: ProgressBar
     private lateinit var recordSampleBtn: Button
@@ -138,6 +166,9 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var langHindiBtn: Button
     private lateinit var langEnglishBtn: Button
     private lateinit var hdVoiceSwitch: SwitchCompat
+    private lateinit var expressiveVoiceSwitch: SwitchCompat
+    private lateinit var aiDepthBtn: Button
+    private lateinit var aiPersonaBtn: Button
     private lateinit var hybridCloudSwitch: SwitchCompat
     private lateinit var drivingAnnounceSwitch: SwitchCompat
     private lateinit var cloudUrlInput: EditText
@@ -146,6 +177,8 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var selectedGender: VoiceGender = VoiceGender.MALE
     private var selectedLocaleTag: String = "en-IN"
     private var selectedThresholdPct: Int = 68
+    private var selectedAiDepthMode: String = "auto"
+    private var selectedAiPersona: String = "companion"
 
     // Tab 3: Permissions
     private lateinit var permMicStatus: TextView
@@ -176,6 +209,12 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             analyzeCapturedBitmapWithVision(bitmap, pendingVisionPrompt)
         }
 
+    private val documentReaderLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            if (uri == null) return@registerForActivityResult
+            analyzeSelectedDocumentWithAi(uri)
+        }
+
     private val speechActivityFallback =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             isListening = false
@@ -200,6 +239,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         customTriggerStore = CustomTriggerStore(this)
         commandEngine = JarvisCommandEngine(this, profileManager, customTriggerStore)
         cloudBridge = JarvisCloudBridge(this)
+        liveVoiceSession = JarvisLiveVoiceSession(this)
         updateManager = AppUpdateManager(this)
         tts = TextToSpeech(this, this)
 
@@ -208,6 +248,8 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         selectedLocaleTag = currentProfile.speechLocaleTag
         wakeWordModeEnabled = currentProfile.wakeWordEnabled
         selectedThresholdPct = (currentProfile.voiceMatchThreshold * 100f).toInt().coerceIn(60, 90)
+        selectedAiDepthMode = currentProfile.aiDepthMode
+        selectedAiPersona = currentProfile.aiPersona
 
         setContentView(buildRootLayout())
         selectTab(AppTab.JARVIS)
@@ -369,31 +411,32 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         header.addView(headerSubtitleText)
         root.addView(header)
 
-        // 4-Tab Navigation Row
+        // 5-Tab Navigation Row
         val tabRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor("#111827"))
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(6), dp(8), dp(6), dp(8))
         }
         val tabDefs = listOf(
             AppTab.JARVIS to "Jarvis",
-            AppTab.VOICE_SETUP to "Voice Setup",
+            AppTab.AI_SUITE to "AI Suite",
+            AppTab.VOICE_SETUP to "Voice",
             AppTab.PERMISSIONS to "Setup",
             AppTab.UPDATES to "Updates"
         )
         for ((tab, label) in tabDefs) {
             val btn = Button(this).apply {
                 text = label
-                textSize = 12f
+                textSize = 11f
                 isAllCaps = false
-                setPadding(dp(6), dp(8), dp(6), dp(8))
+                setPadding(dp(3), dp(8), dp(3), dp(8))
                 layoutParams = LinearLayout.LayoutParams(
                     0,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     1f
                 ).apply {
-                    marginStart = dp(3)
-                    marginEnd = dp(3)
+                    marginStart = dp(2)
+                    marginEnd = dp(2)
                 }
                 setOnClickListener { selectTab(tab) }
             }
@@ -412,16 +455,19 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         val jarvisPanel = wrapInScroll(buildJarvisTab())
+        val aiSuitePanel = wrapInScroll(buildAiSuiteTab())
         val voiceSetupPanel = wrapInScroll(buildVoiceSetupTab())
         val permissionsPanel = wrapInScroll(buildPermissionsTab())
         val updatesPanel = wrapInScroll(buildUpdatesTab())
 
         tabPanels[AppTab.JARVIS] = jarvisPanel
+        tabPanels[AppTab.AI_SUITE] = aiSuitePanel
         tabPanels[AppTab.VOICE_SETUP] = voiceSetupPanel
         tabPanels[AppTab.PERMISSIONS] = permissionsPanel
         tabPanels[AppTab.UPDATES] = updatesPanel
 
         contentFrame.addView(jarvisPanel)
+        contentFrame.addView(aiSuitePanel)
         contentFrame.addView(voiceSetupPanel)
         contentFrame.addView(permissionsPanel)
         contentFrame.addView(updatesPanel)
@@ -475,6 +521,14 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             setOnClickListener { handleMicButtonClick() }
         }
         micCard.addView(micButton)
+
+        liveCallBtn = makeSmallButton("LIVE VOICE CALL", "#7C3AED") { toggleLiveVoiceCall() }
+        hdAiMicBtn = makeSmallButton("HD AI MIC (Noise-Proof)", "#0D9488") { handleHdAiMicClick() }
+        micCard.addView(makeTwoColumnRow(liveCallBtn, hdAiMicBtn))
+
+        liveTranslateBtn = makeSmallButton("LIVE INTERPRETER (70+)", "#D97706") { toggleLiveTranslate() }
+        val docReaderBtn = makeSmallButton("PDF / DOC READER (AI)", "#0284C7") { launchDocumentReader() }
+        micCard.addView(makeTwoColumnRow(liveTranslateBtn, docReaderBtn))
 
         wakeModeButton = Button(this).apply {
             text = if (wakeWordModeEnabled) "HEY JARVIS WAKE MODE: ON" else "HEY JARVIS WAKE MODE: OFF"
@@ -670,7 +724,531 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         return col
     }
 
-    // ==================== TAB 2: VOICE SETUP ====================
+    // ==================== TAB 2: AI SUITE (ROUTINES, MEMORY, REMINDERS, EXPENSES, HABITS, NOTES) ====================
+    private fun buildAiSuiteTab(): View {
+        val col = makeTabContainer()
+
+        // 1. Smart Routines (1-Tap)
+        val routineCard = makeCard()
+        routineCard.addView(makeHeading("1. Smart Routines (1-Tap Automation)", 16f))
+        routineCard.addView(makeSubtext("Ek tap me multiple phone settings aur briefings chalayein:"))
+        routineCard.addView(
+            makeTwoColumnRow(
+                makeSmallButton("Good Morning", "#059669") {
+                    selectTab(AppTab.JARVIS)
+                    executeCommand("Good morning Jarvis")
+                },
+                makeSmallButton("Good Night", "#4338CA") {
+                    selectTab(AppTab.JARVIS)
+                    executeCommand("Good night Jarvis")
+                }
+            )
+        )
+        routineCard.addView(
+            makeTwoColumnRow(
+                makeSmallButton("Driving Mode", "#0284C7") {
+                    selectTab(AppTab.JARVIS)
+                    executeCommand("Driving mode on karo")
+                },
+                makeSmallButton("Office / Meeting", "#6D28D9") {
+                    selectTab(AppTab.JARVIS)
+                    executeCommand("Office mode on karo")
+                }
+            )
+        )
+        routineCard.addView(
+            makeTwoColumnRow(
+                makeSmallButton("Study / Focus", "#0F766E") {
+                    selectTab(AppTab.JARVIS)
+                    executeCommand("Study mode on karo")
+                },
+                makeSmallButton("Gym / Workout", "#B45309") {
+                    selectTab(AppTab.JARVIS)
+                    executeCommand("Gym mode on karo")
+                }
+            )
+        )
+        col.addView(routineCard)
+
+        // 2. Multimodal AI Tools + Live Text Translator
+        val toolsCard = makeCard()
+        toolsCard.addView(makeHeading("2. Vision, PDF Reader & Translator", 16f))
+        toolsCard.addView(
+            makeTwoColumnRow(
+                makeSmallButton("Camera Vision", "#0D9488") {
+                    selectTab(AppTab.JARVIS)
+                    launchCameraVision("Is photo mein kya hai? Clearly samjhao.")
+                },
+                makeSmallButton("PDF / Bill Reader", "#0284C7") {
+                    selectTab(AppTab.JARVIS)
+                    launchDocumentReader()
+                }
+            )
+        )
+        toolsCard.addView(
+            makeTwoColumnRow(
+                makeSmallButton("Live Voice Call", "#7C3AED") {
+                    selectTab(AppTab.JARVIS)
+                    toggleLiveVoiceCall()
+                },
+                makeSmallButton("70+ Interpreter", "#D97706") {
+                    selectTab(AppTab.JARVIS)
+                    toggleLiveTranslate()
+                }
+            )
+        )
+
+        toolsCard.addView(makeSubtext("Quick Text Translator (Translate & Speak):"))
+        suiteTranslateInput = EditText(this).apply {
+            hint = "Koi bhi sentence likhein (e.g. Kal subah 9 baje meeting hai)"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            textSize = 13f
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBox("#1E293B", "#334155")
+            layoutParams = marginTop(8)
+        }
+        toolsCard.addView(suiteTranslateInput)
+
+        val transLangs = listOf(
+            "English", "Hindi", "Bengali", "Marathi", "Tamil", "Telugu",
+            "Gujarati", "Punjabi", "Arabic", "Spanish", "French", "German", "Japanese"
+        )
+        suiteTranslateLangSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@SetupActivity, android.R.layout.simple_spinner_dropdown_item, transLangs)
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            layoutParams = marginTop(8)
+        }
+        toolsCard.addView(suiteTranslateLangSpinner)
+
+        toolsCard.addView(makeButton("Translate & Speak", "#0284C7") {
+            val txt = suiteTranslateInput.text.toString().trim()
+            val targetLang = suiteTranslateLangSpinner.selectedItem?.toString() ?: "English"
+            if (txt.isEmpty()) {
+                Toast.makeText(this, "Pehle translate karne ke liye text likhein.", Toast.LENGTH_SHORT).show()
+            } else {
+                translateTextInSuite(txt, targetLang)
+            }
+        })
+        suiteTranslateOutput = makeSubtext("Translated result yahan dikhega aur speaker par bajega.")
+        toolsCard.addView(suiteTranslateOutput)
+        col.addView(toolsCard)
+
+        // 3. Long-Term Personal Memory Vault
+        val memCard = makeCard()
+        memCard.addView(makeHeading("3. Long-Term Memory Vault", 16f))
+        memCard.addView(makeSubtext("Jarvis jo personal details hamesha yaad rakhta hai:"))
+        memCard.addView(makeButton("+ Add Personal Memory", "#2563EB") { showAddMemoryDialog() })
+        suiteMemoriesList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = marginTop(8)
+        }
+        memCard.addView(suiteMemoriesList)
+        col.addView(memCard)
+
+        // 4. Exact-Time Speaking Reminders
+        val remCard = makeCard()
+        remCard.addView(makeHeading("4. Speaking Reminders (Exact Alarm)", 16f))
+        remCard.addView(makeSubtext("Time hone par Jarvis khud bol kar yaad dilayega:"))
+        remCard.addView(makeButton("+ Schedule Speaking Reminder", "#7C3AED") { showAddReminderDialog() })
+        suiteRemindersList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = marginTop(8)
+        }
+        remCard.addView(suiteRemindersList)
+        col.addView(remCard)
+
+        // 5. Voice Expense Tracker
+        val expCard = makeCard()
+        expCard.addView(makeHeading("5. Expense Tracker (INR)", 16f))
+        suiteExpenseSummaryText = makeSubtext("Loading expenses...")
+        expCard.addView(suiteExpenseSummaryText)
+        expCard.addView(makeButton("+ Log New Expense", "#059669") { showAddExpenseDialog() })
+        suiteExpensesList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = marginTop(8)
+        }
+        expCard.addView(suiteExpensesList)
+        col.addView(expCard)
+
+        // 6. Daily Habit Tracker & Streaks
+        val habitCard = makeCard()
+        habitCard.addView(makeHeading("6. Daily Habits & Streaks", 16f))
+        habitCard.addView(makeSubtext("Roz ki habits track karein aur streak maintain karein:"))
+        habitCard.addView(makeButton("+ Add Daily Habit", "#D97706") { showAddHabitDialog() })
+        suiteHabitsList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = marginTop(8)
+        }
+        habitCard.addView(suiteHabitsList)
+        col.addView(habitCard)
+
+        // 7. Notes & Shopping List
+        val notesCard = makeCard()
+        notesCard.addView(makeHeading("7. Notes & Shopping List", 16f))
+        notesCard.addView(
+            makeTwoColumnRow(
+                makeSmallButton("+ Add Note / Item", "#0F766E") { showAddNoteDialog() },
+                makeSmallButton("Read Shopping List", "#1E293B") {
+                    selectTab(AppTab.JARVIS)
+                    executeCommand("Shopping list padho")
+                }
+            )
+        )
+        suiteNotesList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = marginTop(8)
+        }
+        notesCard.addView(suiteNotesList)
+        col.addView(notesCard)
+
+        // 8. Vault Backup & Restore
+        val backupCard = makeCard()
+        backupCard.addView(makeHeading("8. Personal Vault Backup & Restore", 16f))
+        backupCard.addView(makeSubtext("Memories, Expenses, Habits aur Reminders ko JSON backup me export/restore karein:"))
+        backupCard.addView(makeButton("Open Vault Backup / Restore", "#4338CA") { showVaultBackupDialog() })
+        col.addView(backupCard)
+
+        return col
+    }
+
+    private fun translateTextInSuite(text: String, targetLang: String) {
+        val cfg = profileManager.load()
+        suiteTranslateOutput.text = "Translating to $targetLang..."
+        uiScope.launch {
+            val res = cloudBridge.translateLive(cfg.hybridCloudUrl, text, targetLang)
+            if (res != null && res.translatedText.isNotBlank()) {
+                val hint = if (res.pronunciationHint.isNotBlank()) "\n(${res.pronunciationHint})" else ""
+                suiteTranslateOutput.text = "${res.translatedText}$hint"
+                suiteTranslateOutput.setTextColor(Color.parseColor("#4ADE80"))
+                lastSpokenReply = res.translatedText
+                speak(res.translatedText, autoListenAfter = false)
+            } else {
+                suiteTranslateOutput.text = "Online translator reachable nahi hai. Internet ya Cloud URL check karein."
+                suiteTranslateOutput.setTextColor(Color.parseColor("#F87171"))
+            }
+        }
+    }
+
+    private fun showAddMemoryDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(4))
+        }
+        val keyInput = EditText(this).apply { hint = "Topic (e.g. Bike Number, Mom Birthday)" }
+        val factInput = EditText(this).apply { hint = "Fact (e.g. MH12 AB 4567)" }
+        box.addView(keyInput)
+        box.addView(factInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("Save Long-Term Memory")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val fact = factInput.text.toString().trim()
+                if (fact.isNotBlank()) {
+                    commandEngine.vault.rememberFact(keyInput.text.toString().trim(), fact)
+                    renderAiSuiteLists()
+                    Toast.makeText(this, "Memory saved!", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showAddReminderDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(4))
+        }
+        val titleInput = EditText(this).apply { hint = "Kya yaad dilana hai? (e.g. Dawai leni hai)" }
+        val minsInput = EditText(this).apply {
+            hint = "Kitne minute baad? (e.g. 15)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText("15")
+        }
+        box.addView(titleInput)
+        box.addView(minsInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("Schedule Speaking Reminder")
+            .setView(box)
+            .setPositiveButton("Set Reminder") { _, _ ->
+                val title = titleInput.text.toString().trim()
+                val mins = minsInput.text.toString().trim().toIntOrNull()?.coerceIn(1, 1440) ?: 15
+                if (title.isNotBlank()) {
+                    val dueMs = commandEngine.vault.computeDueTimeMs(mins, null, null)
+                    commandEngine.vault.scheduleSpeakingReminder(title, dueMs)
+                    renderAiSuiteLists()
+                    Toast.makeText(this, "Speaking reminder set for $mins min!", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showAddExpenseDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(4))
+        }
+        val amtInput = EditText(this).apply {
+            hint = "Amount in ₹ (e.g. 250)"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+        val noteInput = EditText(this).apply { hint = "Note (e.g. Petrol, Lunch, Recharge)" }
+        box.addView(amtInput)
+        box.addView(noteInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("Log Expense")
+            .setView(box)
+            .setPositiveButton("Add") { _, _ ->
+                val amt = amtInput.text.toString().trim().toDoubleOrNull() ?: 0.0
+                if (amt > 0.0) {
+                    commandEngine.vault.logExpense(amt, "", noteInput.text.toString().trim())
+                    renderAiSuiteLists()
+                    Toast.makeText(this, "Expense ₹${amt.toInt()} logged!", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showAddHabitDialog() {
+        val input = EditText(this).apply {
+            hint = "Habit name (e.g. Morning Walk, Gym, Drink Water)"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Add Daily Habit")
+            .setView(input)
+            .setPositiveButton("Add") { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isNotBlank()) {
+                    commandEngine.vault.addHabit(name)
+                    renderAiSuiteLists()
+                    Toast.makeText(this, "Habit added: $name", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showAddNoteDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(4))
+        }
+        val contentInput = EditText(this).apply { hint = "Note ya Shopping item likhein" }
+        val catSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@SetupActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("note", "shopping", "todo")
+            )
+        }
+        box.addView(contentInput)
+        box.addView(catSpinner)
+
+        AlertDialog.Builder(this)
+            .setTitle("Add Note / Shopping Item")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val txt = contentInput.text.toString().trim()
+                val cat = catSpinner.selectedItem?.toString() ?: "note"
+                if (txt.isNotBlank()) {
+                    commandEngine.productivityStore.addNote(txt, cat)
+                    renderAiSuiteLists()
+                    Toast.makeText(this, "Saved to $cat!", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun makeSuiteItemRow(
+        title: String,
+        subtitle: String,
+        actionLabel: String? = null,
+        actionColor: String = "#059669",
+        onAction: (() -> Unit)? = null,
+        onDelete: (() -> Unit)? = null
+    ): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundedBox("#0F172A", "#1E293B")
+            layoutParams = marginTop(6)
+        }
+        val txtCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        txtCol.addView(TextView(this).apply {
+            text = title
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+        })
+        if (subtitle.isNotBlank()) {
+            txtCol.addView(TextView(this).apply {
+                text = subtitle
+                textSize = 11f
+                setTextColor(Color.parseColor("#94A3B8"))
+            })
+        }
+        row.addView(txtCol)
+
+        if (actionLabel != null && onAction != null) {
+            row.addView(Button(this).apply {
+                text = actionLabel
+                textSize = 11f
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                background = roundedBox(actionColor, actionColor)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
+                setOnClickListener { onAction() }
+            })
+        }
+        if (onDelete != null) {
+            row.addView(Button(this).apply {
+                text = "Del"
+                textSize = 11f
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                background = roundedBox("#7F1D1D", "#991B1B")
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
+                setOnClickListener { onDelete() }
+            })
+        }
+        return row
+    }
+
+    private fun renderAiSuiteLists() {
+        if (!::suiteMemoriesList.isInitialized) return
+
+        // 1. Memories
+        suiteMemoriesList.removeAllViews()
+        val memories = commandEngine.vault.listMemories()
+        if (memories.isEmpty()) {
+            suiteMemoriesList.addView(makeSubtext("Abhi koi personal memory save nahi hai. Boliye: 'Yaad rakhna meri bike number ...'"))
+        } else {
+            for (m in memories.take(20)) {
+                suiteMemoriesList.addView(
+                    makeSuiteItemRow(
+                        title = m.key,
+                        subtitle = "${m.fact}  [${m.category}]",
+                        onDelete = {
+                            commandEngine.vault.deleteMemoryById(m.id)
+                            renderAiSuiteLists()
+                        }
+                    )
+                )
+            }
+        }
+
+        // 2. Speaking Reminders
+        suiteRemindersList.removeAllViews()
+        val timeFmt = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault())
+        val reminders = commandEngine.vault.listScheduledReminders()
+        if (reminders.isEmpty()) {
+            suiteRemindersList.addView(makeSubtext("Koi scheduled speaking reminder nahi hai."))
+        } else {
+            for (r in reminders.take(15)) {
+                val statusTag = if (r.triggered) "Done" else "Armed · ${timeFmt.format(Date(r.dueAtMs))}"
+                suiteRemindersList.addView(
+                    makeSuiteItemRow(
+                        title = r.title,
+                        subtitle = statusTag,
+                        onDelete = {
+                            commandEngine.vault.deleteReminderById(r.id)
+                            renderAiSuiteLists()
+                        }
+                    )
+                )
+            }
+        }
+
+        // 3. Expenses
+        suiteExpenseSummaryText.text =
+            "${commandEngine.vault.summarizeExpenses("today")}\n${commandEngine.vault.summarizeExpenses("month")}"
+        suiteExpensesList.removeAllViews()
+        val expenses = commandEngine.vault.listExpenses()
+        if (expenses.isEmpty()) {
+            suiteExpensesList.addView(makeSubtext("Koi kharcha record nahi hua hai."))
+        } else {
+            for (e in expenses.take(15)) {
+                suiteExpensesList.addView(
+                    makeSuiteItemRow(
+                        title = "₹${if (e.amount % 1.0 == 0.0) e.amount.toInt() else e.amount} · ${e.note}",
+                        subtitle = "${e.category.uppercase(Locale.ROOT)} · ${e.dateIso}",
+                        onDelete = {
+                            commandEngine.vault.deleteExpenseById(e.id)
+                            renderAiSuiteLists()
+                        }
+                    )
+                )
+            }
+        }
+
+        // 4. Habits
+        suiteHabitsList.removeAllViews()
+        val habits = commandEngine.vault.listHabits()
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        if (habits.isEmpty()) {
+            suiteHabitsList.addView(makeSubtext("Koi daily habit add nahi hai. Upar '+ Add Daily Habit' tap karein."))
+        } else {
+            for (h in habits.take(15)) {
+                val doneToday = h.lastCheckedDate == today
+                suiteHabitsList.addView(
+                    makeSuiteItemRow(
+                        title = h.name,
+                        subtitle = if (doneToday) "Done Today · ${h.streak} din streak" else "Pending Today · ${h.streak} din streak",
+                        actionLabel = if (doneToday) "Done ✓" else "Mark Done",
+                        actionColor = if (doneToday) "#334155" else "#059669",
+                        onAction = {
+                            commandEngine.vault.markHabitDone(h.name)
+                            renderAiSuiteLists()
+                        },
+                        onDelete = {
+                            commandEngine.vault.deleteHabitById(h.id)
+                            renderAiSuiteLists()
+                        }
+                    )
+                )
+            }
+        }
+
+        // 5. Notes & Shopping
+        suiteNotesList.removeAllViews()
+        val notes = commandEngine.productivityStore.loadNotes()
+        if (notes.isEmpty()) {
+            suiteNotesList.addView(makeSubtext("Koi note ya shopping item saved nahi hai."))
+        } else {
+            for (n in notes.take(15)) {
+                suiteNotesList.addView(
+                    makeSuiteItemRow(
+                        title = n.content,
+                        subtitle = "${n.category.uppercase(Locale.ROOT)} · ${n.createdAt}",
+                        onDelete = {
+                            commandEngine.productivityStore.deleteNoteById(n.id)
+                            renderAiSuiteLists()
+                        }
+                    )
+                )
+            }
+        }
+    }
+
+    // ==================== TAB 3: VOICE SETUP ====================
     private fun buildVoiceSetupTab(): View {
         val col = makeTabContainer()
         val current = profileManager.load()
@@ -802,12 +1380,34 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         personaCard.addView(langRow)
 
         hdVoiceSwitch = SwitchCompat(this).apply {
-            text = "Realistic Human HD Voice (Google Neural / Natural Cadence)"
+            text = "Realistic Human HD Voice (Gemini 3.8 Neural Voice)"
             setTextColor(Color.WHITE)
             isChecked = current.hdNaturalVoicePreferred
             layoutParams = marginTop(12)
         }
         personaCard.addView(hdVoiceSwitch)
+
+        expressiveVoiceSwitch = SwitchCompat(this).apply {
+            text = "Expressive Emotion Voice (Tone & Feeling ke hisaab se bole)"
+            setTextColor(Color.WHITE)
+            isChecked = current.expressiveVoiceEnabled
+            layoutParams = marginTop(8)
+        }
+        personaCard.addView(expressiveVoiceSwitch)
+
+        aiDepthBtn = makeSmallButton(aiDepthLabel(selectedAiDepthMode), "#1E293B") {
+            val modes = listOf("auto", "fast", "deep", "max")
+            selectedAiDepthMode = modes[(modes.indexOf(selectedAiDepthMode) + 1) % modes.size]
+            aiDepthBtn.text = aiDepthLabel(selectedAiDepthMode)
+            saveVoiceProfileFromUi(speakConfirmation = false)
+        }
+        aiPersonaBtn = makeSmallButton(aiPersonaLabel(selectedAiPersona), "#1E293B") {
+            val styles = listOf("companion", "executive", "tutor", "coder", "wellness")
+            selectedAiPersona = styles[(styles.indexOf(selectedAiPersona) + 1) % styles.size]
+            aiPersonaBtn.text = aiPersonaLabel(selectedAiPersona)
+            saveVoiceProfileFromUi(speakConfirmation = false)
+        }
+        personaCard.addView(makeTwoColumnRow(aiDepthBtn, aiPersonaBtn))
 
         personaCard.addView(makeSmallButton("Download HD Indian Male/Female Voice Pack", "#0F766E") {
             runCatching {
@@ -898,6 +1498,24 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             layoutParams = marginTop(6)
         }
         personaCard.addView(cloudUrlInput)
+
+        cloudHealthStatusText = makeSubtext("Tap below to verify Online Gemini 4 AI Server connection.")
+        personaCard.addView(cloudHealthStatusText)
+        personaCard.addView(makeSmallButton("Test Online AI Server Connection", "#0284C7") {
+            val url = cloudUrlInput.text.toString().trim()
+            cloudHealthStatusText.text = "Testing connection to $url..."
+            cloudHealthStatusText.setTextColor(Color.parseColor("#38BDF8"))
+            uiScope.launch {
+                val status = cloudBridge.checkServerHealth(url)
+                if (status != null) {
+                    cloudHealthStatusText.text = status
+                    cloudHealthStatusText.setTextColor(Color.parseColor("#4ADE80"))
+                } else {
+                    cloudHealthStatusText.text = "Offline / Server unreachable. Internet aur URL check karein."
+                    cloudHealthStatusText.setTextColor(Color.parseColor("#F87171"))
+                }
+            }
+        })
 
         // Dual-SIM Voice Labels
         personaCard.addView(makeSubtext("Dual-SIM Labels (Call karte waqt SIM choose karne ke liye):"))
@@ -1069,6 +1687,15 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun stopForegroundMicConsumers() {
         isListening = false
         isWakeListening = false
+        isNeuralMicRecording = false
+        neuralAudioRecorder.stopNow()
+        if (::liveVoiceSession.isInitialized && liveVoiceSession.isActive()) {
+            liveVoiceSession.stop()
+            runOnUiThread {
+                refreshLiveCallButton(false)
+                refreshLiveTranslateButton(false)
+            }
+        }
         offlineWakeSpotter.stop()
         wakeCycle?.cancel()
         wakeCycle = null
@@ -1385,8 +2012,10 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     greetingPrefix = cfg.greetingPrefix,
                     gender = cfg.gender,
                     locale = cfg.speechLocaleTag,
-                    recentTurns = recentHistory.reversed().takeLast(8),
-                    deviceSnapshot = snapshot
+                    recentTurns = recentHistory.reversed().takeLast(16),
+                    deviceSnapshot = snapshot,
+                    depthMode = cfg.aiDepthMode,
+                    persona = cfg.aiPersona
                 )
                 if (plan != null) {
                     val ytQuery = commandEngine.extractYoutubeQueryFromAiPlan(plan)
@@ -1396,7 +2025,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         null
                     }
                     val result = commandEngine.executeAiPlan(plan, directYtUrl)
-                    handleActionOutputUi(utterance, result, plan.sources.size)
+                    handleActionOutputUi(utterance, result, plan.sources.size, plan.voiceStyleHint)
                 } else {
                     executeOfflineFallback(utterance)
                 }
@@ -1409,18 +2038,19 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun executeOfflineFallback(utterance: String) {
         val result = commandEngine.execute(utterance)
-        handleActionOutputUi(utterance, result, sourcesCount = 0)
+        handleActionOutputUi(utterance, result, sourcesCount = 0, voiceStyleHint = "")
     }
 
     private fun handleActionOutputUi(
         utterance: String,
         result: com.voiceassist.jarvis.engine.JarvisActionOutput,
-        sourcesCount: Int
+        sourcesCount: Int,
+        voiceStyleHint: String = ""
     ) {
         if (result.requestsCameraVision) {
             replyBadgeText.text = "AI · CAMERA VISION"
             replyBodyText.text = result.spokenText
-            speak(result.spokenText, autoListenAfter = false)
+            speak(result.spokenText, autoListenAfter = false, voiceStyleHint = voiceStyleHint)
             launchCameraVision(result.visionPrompt)
             return
         }
@@ -1439,12 +2069,564 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         replyBodyText.text = result.spokenText
         lastSpokenReply = result.spokenText
         renderQuickReplies(result.quickReplies)
-        speak(result.spokenText, autoListenAfter = result.autoListenFollowUp)
+        speak(result.spokenText, autoListenAfter = result.autoListenFollowUp, voiceStyleHint = voiceStyleHint)
 
         recentHistory.add(0, utterance to result.spokenText)
-        if (recentHistory.size > 8) recentHistory.removeAt(recentHistory.lastIndex)
+        if (recentHistory.size > 16) recentHistory.removeAt(recentHistory.lastIndex)
         renderHistory()
         refreshInboxBanner()
+        renderAiSuiteLists()
+    }
+
+    // ==================== LIVE VOICE CALL, INTERPRETER & DIRECT HD AI MIC ====================
+    private fun refreshLiveCallButton(active: Boolean) {
+        if (!::liveCallBtn.isInitialized) return
+        liveCallBtn.text = if (active) "END LIVE CALL" else "LIVE VOICE CALL"
+        liveCallBtn.background = roundedBox(
+            if (active) "#DC2626" else "#7C3AED",
+            if (active) "#F87171" else "#A78BFA"
+        )
+    }
+
+    private fun refreshLiveTranslateButton(active: Boolean, label: String = "LIVE INTERPRETER (70+)") {
+        if (!::liveTranslateBtn.isInitialized) return
+        liveTranslateBtn.text = if (active) "END TRANSLATOR" else label
+        liveTranslateBtn.background = roundedBox(
+            if (active) "#DC2626" else "#D97706",
+            if (active) "#F87171" else "#FBBF24"
+        )
+    }
+
+    private fun toggleLiveVoiceCall() {
+        if (liveVoiceSession.isActive()) {
+            liveVoiceSession.stop()
+            refreshLiveCallButton(false)
+            refreshLiveTranslateButton(false)
+            micStatusText.text = "Live Voice Call ended."
+            if (wakeWordModeEnabled) {
+                mainHandler.postDelayed({ startWakeWordStandby() }, 450L)
+            }
+            return
+        }
+
+        if (!hasPerm(Manifest.permission.RECORD_AUDIO)) {
+            Toast.makeText(this, "Live Call ke liye Microphone permission allow karein.", Toast.LENGTH_SHORT).show()
+            requestCorePermissions()
+            return
+        }
+
+        val cfg = profileManager.load()
+        if (!cfg.hybridCloudEnabled || !ReliableSpeechRecognizerHelper.isNetworkAvailable(this)) {
+            Toast.makeText(this, "Live Voice Call ke liye internet aur Online AI Brain ON hona zaroori hai.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        stopForegroundMicConsumers()
+        cloudBridge.stopPlayback()
+        tts?.stop()
+        refreshLiveCallButton(true)
+        refreshLiveTranslateButton(false)
+        replyBadgeText.text = "GEMINI 4 LIVE CALL"
+        replyBodyText.text = "Full-duplex real-time voice call (Speakerphone + Live Search) connect ho raha hai..."
+        micStatusText.text = "Connecting Live Call..."
+
+        val memoriesSummary = commandEngine.vault.listMemories()
+            .take(15)
+            .joinToString("; ") { "${it.key}: ${it.fact}" }
+
+        liveVoiceSession.start(
+            baseUrl = cfg.hybridCloudUrl,
+            assistantName = profileManager.assistantDisplayName(),
+            gender = cfg.gender,
+            locale = cfg.speechLocaleTag,
+            greetingPrefix = cfg.greetingPrefix,
+            persona = cfg.aiPersona,
+            memoriesSummary = memoriesSummary,
+            proactiveMode = false,
+            callback = object : JarvisLiveVoiceSession.Callback {
+                override fun onConnected(voiceName: String) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        micStatusText.text = "LIVE CALL ACTIVE ($voiceName · Speakerphone) — Normal human jaisa baat karein, live Google Search bhi call ke beech chalega!"
+                        replyBadgeText.text = "LIVE CALL · $voiceName"
+                        replyBodyText.text = "Mic live hai! Aap seedha baat karein — Jarvis real-time sun kar jawab dega."
+                    }
+                }
+
+                override fun onStatus(text: String) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) micStatusText.text = text
+                    }
+                }
+
+                override fun onInputTranscript(text: String) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            commandInput.setText(text)
+                            micStatusText.text = "You: \"$text\""
+                        }
+                    }
+                }
+
+                override fun onOutputTranscript(text: String) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            replyBodyText.text = text
+                            lastSpokenReply = text
+                        }
+                    }
+                }
+
+                override fun onToolCall(name: String, args: JSONObject) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            handleLiveCallTool(name, args)
+                        }
+                    }
+                }
+
+                override fun onLiveSearchResult(query: String, answer: String, sourceCount: Int) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            replyBadgeText.text = "LIVE GOOGLE SEARCH ($sourceCount SOURCES)"
+                            micStatusText.text = "Live Search: \"$query\""
+                            if (answer.isNotBlank()) {
+                                replyBodyText.text = answer
+                            }
+                        }
+                    }
+                }
+
+                override fun onError(message: String) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        refreshLiveCallButton(false)
+                        refreshLiveTranslateButton(false)
+                        micStatusText.text = "Live Call: $message"
+                        replyBadgeText.text = "LIVE CALL ERROR"
+                        replyBodyText.text = message
+                    }
+                }
+
+                override fun onClosed() {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        refreshLiveCallButton(false)
+                        refreshLiveTranslateButton(false)
+                        if (wakeWordModeEnabled && !isListening) {
+                            mainHandler.postDelayed({ startWakeWordStandby() }, 500L)
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    private fun toggleLiveTranslate() {
+        if (liveVoiceSession.isActive()) {
+            liveVoiceSession.stop()
+            refreshLiveCallButton(false)
+            refreshLiveTranslateButton(false)
+            micStatusText.text = "Live Speech Interpreter ended."
+            if (wakeWordModeEnabled) {
+                mainHandler.postDelayed({ startWakeWordStandby() }, 450L)
+            }
+            return
+        }
+
+        if (!hasPerm(Manifest.permission.RECORD_AUDIO)) {
+            Toast.makeText(this, "Live Interpreter ke liye Microphone permission allow karein.", Toast.LENGTH_SHORT).show()
+            requestCorePermissions()
+            return
+        }
+
+        val cfg = profileManager.load()
+        if (!cfg.hybridCloudEnabled || !ReliableSpeechRecognizerHelper.isNetworkAvailable(this)) {
+            Toast.makeText(this, "Live Interpreter ke liye internet aur Online AI Brain ON hona zaroori hai.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val languages = arrayOf(
+            "English (en-US)" to "en-US",
+            "Hindi (hi-IN)" to "hi-IN",
+            "Bengali (bn-IN)" to "bn-IN",
+            "Marathi (mr-IN)" to "mr-IN",
+            "Tamil (ta-IN)" to "ta-IN",
+            "Telugu (te-IN)" to "te-IN",
+            "Gujarati (gu-IN)" to "gu-IN",
+            "Punjabi (pa-IN)" to "pa-IN",
+            "Arabic (ar-XA)" to "ar-XA",
+            "Spanish (es-ES)" to "es-ES",
+            "French (fr-FR)" to "fr-FR",
+            "German (de-DE)" to "de-DE",
+            "Japanese (ja-JP)" to "ja-JP",
+            "Korean (ko-KR)" to "ko-KR",
+            "Mandarin Chinese (zh)" to "zh"
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("Real-Time Speech Interpreter (Voice Mirror)")
+            .setItems(languages.map { it.first }.toTypedArray()) { _, which ->
+                val (label, code) = languages[which]
+                startLiveTranslateSession(cfg.hybridCloudUrl, label, code)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun startLiveTranslateSession(baseUrl: String, langLabel: String, targetCode: String) {
+        stopForegroundMicConsumers()
+        cloudBridge.stopPlayback()
+        tts?.stop()
+        refreshLiveCallButton(false)
+        refreshLiveTranslateButton(true)
+        replyBadgeText.text = "LIVE INTERPRETER -> ${targetCode.uppercase()}"
+        replyBodyText.text = "Real-time speech translator ($langLabel) with Voice Mirroring connect ho raha hai..."
+        micStatusText.text = "Connecting Live Interpreter..."
+
+        liveVoiceSession.startLiveTranslate(
+            baseUrl = baseUrl,
+            targetLanguageCode = targetCode,
+            mirrorVoice = true,
+            callback = object : JarvisLiveVoiceSession.Callback {
+                override fun onConnected(voiceName: String) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        micStatusText.text = "INTERPRETER LIVE -> $langLabel (Voice Mirror ON) — Seedha boliye!"
+                        replyBadgeText.text = "TRANSLATING -> $langLabel"
+                        replyBodyText.text = "Aap jo bhi bolenge wo real-time $langLabel me aapki awaaz ke style me translate hokar bajega."
+                    }
+                }
+
+                override fun onStatus(text: String) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) micStatusText.text = text
+                    }
+                }
+
+                override fun onInputTranscript(text: String) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            commandInput.setText(text)
+                            micStatusText.text = "Heard: \"$text\""
+                        }
+                    }
+                }
+
+                override fun onOutputTranscript(text: String) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            replyBodyText.text = text
+                            lastSpokenReply = text
+                        }
+                    }
+                }
+
+                override fun onError(message: String) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        refreshLiveTranslateButton(false)
+                        micStatusText.text = "Interpreter: $message"
+                        replyBadgeText.text = "INTERPRETER ERROR"
+                        replyBodyText.text = message
+                    }
+                }
+
+                override fun onClosed() {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        refreshLiveTranslateButton(false)
+                        if (wakeWordModeEnabled && !isListening) {
+                            mainHandler.postDelayed({ startWakeWordStandby() }, 500L)
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    private fun launchDocumentReader() {
+        val cfg = profileManager.load()
+        if (!cfg.hybridCloudEnabled || !ReliableSpeechRecognizerHelper.isNetworkAvailable(this)) {
+            Toast.makeText(this, "PDF / Document AI Reader ke liye internet aur Online AI Brain ON hona zaroori hai.", Toast.LENGTH_LONG).show()
+            return
+        }
+        stopForegroundMicConsumers()
+        runCatching {
+            documentReaderLauncher.launch(arrayOf("application/pdf", "image/*", "audio/*", "text/*"))
+        }.onFailure {
+            Toast.makeText(this, "File picker open nahi ho paya.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun analyzeSelectedDocumentWithAi(uri: Uri) {
+        val cfg = profileManager.load()
+        val mimeType = contentResolver.getType(uri) ?: "application/pdf"
+        var fileName = "document"
+        runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) fileName = cursor.getString(idx) ?: fileName
+                }
+            }
+        }
+
+        val customPrompt = commandInput.text.toString().trim()
+            .ifBlank { "Is document/file ka clear summary, key numbers aur action items batao." }
+
+        replyBadgeText.text = "AI READING FILE..."
+        replyBodyText.text = "$fileName deep-read kar raha hoon..."
+        micStatusText.text = "Analyzing $fileName with Gemini 4..."
+
+        uiScope.launch {
+            val bytes = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        val maxBytes = 9 * 1024 * 1024 // 9MB safe limit
+                        while (true) {
+                            val r = input.read(buf)
+                            if (r <= 0) break
+                            total += r
+                            if (total > maxBytes) return@use null
+                            out.write(buf, 0, r)
+                        }
+                        out.toByteArray()
+                    }
+                }.getOrNull()
+            }
+
+            if (bytes == null || bytes.isEmpty()) {
+                val msg = "File padh nahi paya ya 9MB se badi hai. Chhoti PDF/Photo/Audio select karein."
+                replyBadgeText.text = "FILE TOO LARGE"
+                replyBodyText.text = msg
+                Toast.makeText(this@SetupActivity, msg, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+
+            val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            val analysis = cloudBridge.analyzeFileWithAi(
+                baseUrl = cfg.hybridCloudUrl,
+                fileBase64 = base64,
+                mimeType = mimeType,
+                fileName = fileName,
+                prompt = customPrompt,
+                assistantName = profileManager.assistantDisplayName(),
+                locale = cfg.speechLocaleTag
+            )
+
+            if (analysis != null) {
+                val formatted = buildString {
+                    append(analysis.spokenSummary)
+                    if (analysis.keyPoints.isNotEmpty()) {
+                        append("\n\nKey Points:\n")
+                        analysis.keyPoints.forEach { append("• $it\n") }
+                    }
+                    if (analysis.actionItems.isNotEmpty()) {
+                        append("\nAction Items:\n")
+                        analysis.actionItems.forEach { append("→ $it\n") }
+                    }
+                }.trim()
+                replyBadgeText.text = "AI DOC · ${analysis.documentType.uppercase()}"
+                replyBodyText.text = formatted
+                lastSpokenReply = analysis.spokenSummary
+                speak(analysis.spokenSummary, autoListenAfter = false)
+                recentHistory.add(0, "Doc Reader: $fileName" to analysis.spokenSummary)
+                if (recentHistory.size > 16) recentHistory.removeAt(recentHistory.lastIndex)
+                renderHistory()
+            } else {
+                val err = profileManager.formatReply("File analysis abhi fail ho gaya. Internet check karke dobara try karein.")
+                replyBadgeText.text = "DOC READER ERROR"
+                replyBodyText.text = err
+                speak(err, autoListenAfter = false)
+            }
+        }
+    }
+
+    private fun handleLiveCallTool(name: String, args: JSONObject) {
+        when (name) {
+            "execute_phone_action" -> {
+                val explicitCmd = args.optString("command").trim()
+                val cmd = if (explicitCmd.isNotBlank()) {
+                    explicitCmd
+                } else {
+                    synthesizeLiveActionCommand(args)
+                }
+                if (cmd.isNotBlank()) {
+                    val out = commandEngine.execute(cmd)
+                    replyBadgeText.text = "LIVE TOOL · ${out.statusBadge.uppercase()}"
+                    replyBodyText.text = out.spokenText
+                    recentHistory.add(0, "[Live] $cmd" to out.spokenText)
+                    if (recentHistory.size > 16) recentHistory.removeAt(recentHistory.lastIndex)
+                    renderHistory()
+                }
+            }
+            "save_personal_memory" -> {
+                val key = args.optString("key").trim()
+                val fact = args.optString("fact").trim()
+                val cat = args.optString("category", "personal").trim()
+                if (fact.isNotBlank()) {
+                    commandEngine.vault.rememberFact(key, fact, cat)
+                    replyBadgeText.text = "MEMORY SAVED (LIVE)"
+                    Toast.makeText(this, "Saved memory: $fact", Toast.LENGTH_SHORT).show()
+                }
+            }
+            "schedule_speaking_reminder" -> {
+                val title = args.optString("title").trim()
+                val delayMin = args.optInt("delayMinutes", 10).coerceIn(1, 1440)
+                if (title.isNotBlank()) {
+                    val dueMs = commandEngine.vault.computeDueTimeMs(delayMin, null, null)
+                    commandEngine.vault.scheduleSpeakingReminder(title, dueMs)
+                    replyBadgeText.text = "REMINDER ARMED ($delayMin MIN)"
+                    Toast.makeText(this, "Speaking reminder set: $title", Toast.LENGTH_SHORT).show()
+                }
+            }
+            "log_expense_or_habit" -> {
+                val kind = args.optString("kind").trim().lowercase()
+                if (kind == "expense") {
+                    val amount = args.optDouble("amount", 0.0)
+                    val note = args.optString("label", "Expense").trim()
+                    val cat = args.optString("category", "other").trim()
+                    if (amount > 0.0) {
+                        commandEngine.vault.logExpense(amount, cat, note)
+                        replyBadgeText.text = "EXPENSE LOGGED (₹${amount.toInt()})"
+                    }
+                } else if (kind == "habit") {
+                    val label = args.optString("label").trim()
+                    if (label.isNotBlank()) {
+                        commandEngine.vault.markHabitDone(label)
+                        replyBadgeText.text = "HABIT DONE: ${label.uppercase()}"
+                    }
+                }
+            }
+        }
+        renderAiSuiteLists()
+    }
+
+    private fun synthesizeLiveActionCommand(args: JSONObject): String {
+        val actionType = args.optString("actionType").trim().lowercase()
+        val target = args.optString("target").trim()
+        val message = args.optString("message").trim()
+        val enabled = if (args.has("enabled") && !args.isNull("enabled")) args.optBoolean("enabled") else null
+        val valueNumber = if (args.has("valueNumber") && !args.isNull("valueNumber")) args.optInt("valueNumber") else null
+        val routine = args.optString("routine").trim()
+        return when (actionType) {
+            "call" -> if (target.isNotBlank()) "Call $target" else ""
+            "whatsapp" -> if (target.isNotBlank()) "WhatsApp $target $message".trim() else ""
+            "sms" -> if (target.isNotBlank()) "SMS $target $message".trim() else ""
+            "open_app" -> if (target.isNotBlank()) "Open $target" else ""
+            "play_music" -> if (target.isNotBlank()) "Play $target" else "Play music"
+            "torch" -> if (enabled == false) "Torch off karo" else "Torch on karo"
+            "wifi" -> if (enabled == false) "WiFi off karo" else "WiFi on karo"
+            "bluetooth" -> if (enabled == false) "Bluetooth off karo" else "Bluetooth on karo"
+            "dnd" -> if (enabled == false) "DND off karo" else "DND on karo"
+            "volume" -> if (valueNumber != null) "Volume $valueNumber percent karo" else "Volume up karo"
+            "brightness" -> if (valueNumber != null) "Brightness $valueNumber percent karo" else ""
+            "alarm" -> if (target.isNotBlank()) "Alarm $target set karo" else "Alarm set karo"
+            "timer" -> if (valueNumber != null) "$valueNumber minute ka timer lagao" else "5 minute ka timer lagao"
+            "navigate" -> if (target.isNotBlank()) "$target ka rasta dikhao" else ""
+            "camera" -> "Camera open karo"
+            "routine" -> if (routine.isNotBlank()) "$routine routine chalao" else "Good morning Jarvis"
+            else -> target
+        }
+    }
+
+    private fun handleHdAiMicClick() {
+        if (isNeuralMicRecording) {
+            neuralAudioRecorder.stopNow()
+            return
+        }
+        if (!hasPerm(Manifest.permission.RECORD_AUDIO)) {
+            Toast.makeText(this, "Pehle Microphone permission allow karein.", Toast.LENGTH_SHORT).show()
+            requestCorePermissions()
+            return
+        }
+        val cfg = profileManager.load()
+        if (!cfg.hybridCloudEnabled || !ReliableSpeechRecognizerHelper.isNetworkAvailable(this)) {
+            Toast.makeText(this, "HD AI Mic ke liye internet chahiye. Normal Mic use kar sakte hain.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        stopForegroundMicConsumers()
+        cloudBridge.stopPlayback()
+        tts?.stop()
+        isNeuralMicRecording = true
+        hdAiMicBtn.text = "STOP HD MIC"
+        hdAiMicBtn.background = roundedBox("#DC2626", "#F87171")
+        micStatusText.text = "HD AI Mic OPEN (Noise-Proof 16kHz) — Boliye, chup hote hi auto-send hoga..."
+
+        uiScope.launch {
+            val wavBase64 = neuralAudioRecorder.recordUtteranceWavBase64(
+                maxDurationMs = 9500L,
+                silenceStopMs = 1350L
+            )
+            isNeuralMicRecording = false
+            hdAiMicBtn.text = "HD AI MIC (Noise-Proof)"
+            hdAiMicBtn.background = roundedBox("#0D9488", "#14B8A6")
+
+            if (wavBase64 == null) {
+                micStatusText.text = "Koi clear awaaz detect nahi hui. Dobara try karein."
+                if (wakeWordModeEnabled) {
+                    mainHandler.postDelayed({ startWakeWordStandby() }, 500L)
+                }
+                return@launch
+            }
+
+            replyBadgeText.text = "GEMINI DIRECT AUDIO BRAIN..."
+            replyBodyText.text = "Aapki raw awaaz aur tone seedha samajh raha hoon..."
+            micStatusText.text = "Sending HD audio to Gemini Brain..."
+
+            val snapshot = commandEngine.buildDeviceSnapshot()
+            val plan = cloudBridge.understandAudioWithAi(
+                baseUrl = cfg.hybridCloudUrl,
+                wavBase64 = wavBase64,
+                assistantName = profileManager.assistantDisplayName(),
+                greetingPrefix = cfg.greetingPrefix,
+                gender = cfg.gender,
+                locale = cfg.speechLocaleTag,
+                recentTurns = recentHistory.reversed().takeLast(16),
+                deviceSnapshot = snapshot,
+                depthMode = cfg.aiDepthMode,
+                persona = cfg.aiPersona
+            )
+
+            if (plan != null) {
+                val heard = plan.heardTranscript.ifBlank { "[HD Voice Command]" }
+                commandInput.setText(heard)
+                micStatusText.text = "HD Audio Heard: \"$heard\""
+                val ytQuery = commandEngine.extractYoutubeQueryFromAiPlan(plan)
+                val directYtUrl = if (ytQuery != null) {
+                    cloudBridge.resolveYoutubeVideoUrl(cfg.hybridCloudUrl, ytQuery)
+                } else {
+                    null
+                }
+                val result = commandEngine.executeAiPlan(plan, directYtUrl)
+                handleActionOutputUi(heard, result, plan.sources.size, plan.voiceStyleHint)
+            } else {
+                val err = profileManager.formatReply("HD AI Mic cloud se connect nahi ho paya. Normal mic try karein.")
+                replyBadgeText.text = "HD AUDIO OFFLINE"
+                replyBodyText.text = err
+                speak(err, autoListenAfter = false)
+            }
+        }
+    }
+
+    private fun aiDepthLabel(mode: String): String = when (mode) {
+        "fast" -> "Brain: Fast"
+        "deep" -> "Brain: Deep"
+        "max" -> "Brain: Ultra Max"
+        else -> "Brain: Auto Smart"
+    }
+
+    private fun aiPersonaLabel(persona: String): String = when (persona) {
+        "executive" -> "Style: Executive"
+        "tutor" -> "Style: Tutor"
+        "coder" -> "Style: Coder"
+        "wellness" -> "Style: Coach"
+        else -> "Style: Companion"
     }
 
     private fun launchCameraVision(prompt: String) {
@@ -1712,7 +2894,10 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             hdNaturalVoicePreferred = hdVoiceSwitch.isChecked,
             hybridCloudUrl = cloudUrlInput.text.toString().trim(),
             hybridCloudEnabled = hybridCloudSwitch.isChecked,
-            drivingAutoAnnounceEnabled = drivingAnnounceSwitch.isChecked
+            drivingAutoAnnounceEnabled = drivingAnnounceSwitch.isChecked,
+            aiDepthMode = selectedAiDepthMode,
+            aiPersona = selectedAiPersona,
+            expressiveVoiceEnabled = expressiveVoiceSwitch.isChecked
         )
         wakeWordModeEnabled = newConfig.wakeWordEnabled
         profileManager.save(newConfig)
@@ -1767,6 +2952,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         refreshEnrollmentUi()
         refreshPermissionBadges()
         renderHistory()
+        renderAiSuiteLists()
     }
 
     private fun refreshCustomRulesButton() {
@@ -2126,26 +3312,30 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun speak(text: String, autoListenAfter: Boolean = false) {
+    private fun speak(text: String, autoListenAfter: Boolean = false, voiceStyleHint: String = "") {
         val cfg = profileManager.load()
-        // Use instant zero-latency local TTS whenever we need to open the command mic right after speaking ("Yes Boss, bataiye")
-        if (!autoListenAfter && cfg.hybridCloudEnabled && cfg.hdNaturalVoicePreferred && cfg.hybridCloudUrl.startsWith("https://")) {
+        // Keep tiny wake ack ("Yes Boss, bataiye") ultra-instant via local TTS,
+        // while using Expressive Gemini 3.8 HD Neural Voice for all real conversational replies (even when auto-listening after!).
+        val isTinyWakeAck = autoListenAfter && text.length <= 28
+        if (!isTinyWakeAck && cfg.hybridCloudEnabled && cfg.hdNaturalVoicePreferred && cfg.hybridCloudUrl.startsWith("https://")) {
             uiScope.launch {
                 val playedHd = cloudBridge.speakWithHdVoice(
                     baseUrl = cfg.hybridCloudUrl,
                     text = text,
                     gender = cfg.gender,
                     locale = cfg.speechLocaleTag,
+                    voiceStyleHint = voiceStyleHint,
+                    expressiveMode = cfg.expressiveVoiceEnabled,
                     onComplete = {
                         if (autoListenAfter) {
                             mainHandler.postDelayed({
-                                if (!isFinishing && !isDestroyed) {
+                                if (!isFinishing && !isDestroyed && !liveVoiceSession.isActive()) {
                                     startSpeechRecognition(forWakeWord = false)
                                 }
                             }, 280L)
                         } else if (wakeWordModeEnabled) {
                             mainHandler.postDelayed({
-                                if (!isFinishing && !isDestroyed && !isListening && wakeWordModeEnabled) {
+                                if (!isFinishing && !isDestroyed && !isListening && !liveVoiceSession.isActive() && wakeWordModeEnabled) {
                                     startWakeWordStandby()
                                 }
                             }, 400L)

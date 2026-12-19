@@ -1,10 +1,12 @@
 import { useState, type FormEvent } from 'react';
 import {
+  AudioLines,
   BellPlus,
   BookOpen,
   Mic,
   MicOff,
   Pause,
+  PhoneCall,
   Play,
   Plus,
   Radio,
@@ -12,6 +14,7 @@ import {
   SkipBack,
   SkipForward,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   Volume2,
   VolumeX,
@@ -58,12 +61,23 @@ import { CustomRulesModal } from './CustomRulesModal';
 import { DeviceRoutinesPanel } from './DeviceRoutinesPanel';
 import { NotesTimersPanel } from './NotesTimersPanel';
 
+import type { AiBrainDepthMode, AiPersonaMode } from '../engine/aiBrain';
+
 export type AssistantBrainMode = 'gemini' | 'local';
 export type SpeechLocale = 'en-IN' | 'hi-IN' | 'en-US';
 
 interface SimulatorWorkspaceProps {
   brainMode: AssistantBrainMode;
   onBrainModeChange: (mode: AssistantBrainMode) => void;
+  aiDepthMode: AiBrainDepthMode;
+  onAiDepthModeChange: (depth: AiBrainDepthMode) => void;
+  aiPersona: AiPersonaMode;
+  onAiPersonaChange: (persona: AiPersonaMode) => void;
+  expressiveVoiceEnabled: boolean;
+  onToggleExpressiveVoice: () => void;
+  isStudioMicRecording: boolean;
+  onToggleStudioMic: () => void;
+  onOpenLiveCall: () => void;
   speechLocale: SpeechLocale;
   onSpeechLocaleChange: (locale: SpeechLocale) => void;
   isThinking: boolean;
@@ -197,6 +211,15 @@ type InboxFilter = 'all' | 'unread' | 'gmail' | 'whatsapp' | 'sms';
 export function SimulatorWorkspace({
   brainMode,
   onBrainModeChange,
+  aiDepthMode,
+  onAiDepthModeChange,
+  aiPersona,
+  onAiPersonaChange,
+  expressiveVoiceEnabled,
+  onToggleExpressiveVoice,
+  isStudioMicRecording,
+  onToggleStudioMic,
+  onOpenLiveCall,
   speechLocale,
   onSpeechLocaleChange,
   isThinking,
@@ -426,6 +449,53 @@ export function SimulatorWorkspace({
                 <option value="en-US">English (en-US)</option>
               </select>
 
+              {brainMode === 'gemini' && (
+                <>
+                  <select
+                    aria-label="AI thinking depth"
+                    value={aiDepthMode}
+                    onChange={(e) => onAiDepthModeChange(e.target.value as AiBrainDepthMode)}
+                    className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1.5 text-xs font-medium text-emerald-900 focus:border-emerald-700 focus:outline-none"
+                  >
+                    <option value="auto">Brain: Auto Smart</option>
+                    <option value="fast">Brain: Fast (Low)</option>
+                    <option value="deep">Brain: Deep (High)</option>
+                    <option value="max">Brain: Ultra Max (XHigh)</option>
+                  </select>
+
+                  <select
+                    aria-label="AI personality mode"
+                    value={aiPersona}
+                    onChange={(e) => onAiPersonaChange(e.target.value as AiPersonaMode)}
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-emerald-700 focus:outline-none"
+                  >
+                    <option value="companion">Style: Human Friend</option>
+                    <option value="executive">Style: Executive Pro</option>
+                    <option value="tutor">Style: Study & Interview</option>
+                    <option value="coder">Style: Tech Partner</option>
+                    <option value="wellness">Style: Calm Wellness</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={onToggleExpressiveVoice}
+                    aria-pressed={expressiveVoiceEnabled}
+                    className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      expressiveVoiceEnabled
+                        ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
+                        : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Sparkles
+                      className={`h-3.5 w-3.5 ${
+                        expressiveVoiceEnabled ? 'text-emerald-700' : 'text-slate-400'
+                      }`}
+                    />
+                    <span>Expressive HD: {expressiveVoiceEnabled ? 'Max' : 'Fast'}</span>
+                  </button>
+                </>
+              )}
+
               <button
                 type="button"
                 onClick={onToggleWakeWord}
@@ -609,13 +679,13 @@ export function SimulatorWorkspace({
               placeholder='Try "Mere unread mails padho" or "Priya ko reply karo ok 8 baje milte hain"'
               className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-700 focus:outline-none focus:ring-2 focus:ring-emerald-700/20"
             />
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {micSupported && (
                 <button
                   type="button"
                   onClick={onToggleMic}
                   aria-label={isListeningMic ? 'Stop microphone listening' : 'Speak voice command'}
-                  className={`flex h-10 items-center justify-center gap-1.5 rounded-lg border px-3.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`flex h-10 items-center justify-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     isListeningMic
                       ? 'border-red-600 bg-red-600 text-white hover:bg-red-700'
                       : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
@@ -626,12 +696,34 @@ export function SimulatorWorkspace({
                 </button>
               )}
               <button
+                type="button"
+                onClick={onToggleStudioMic}
+                disabled={isThinking}
+                title="Direct Gemini Neural Audio Listening — hears whispers, noise, Indian Hinglish & emotion directly!"
+                className={`flex h-10 items-center justify-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  isStudioMicRecording
+                    ? 'border-rose-600 bg-rose-600 text-white animate-pulse'
+                    : 'border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                }`}
+              >
+                <AudioLines className="h-4 w-4" />
+                <span>{isStudioMicRecording ? 'Stop & Send Audio' : 'HD AI Mic'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenLiveCall}
+                className="flex h-10 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0"
+              >
+                <PhoneCall className="h-3.5 w-3.5 text-emerald-400" />
+                <span>Live Call</span>
+              </button>
+              <button
                 type="submit"
                 disabled={isThinking}
                 className="flex h-10 items-center justify-center gap-1.5 rounded-lg bg-emerald-800 px-4 text-sm font-medium text-white transition-colors hover:bg-emerald-900 disabled:opacity-60 whitespace-nowrap shrink-0"
               >
                 <Send className="h-3.5 w-3.5" />
-                <span>{isThinking ? 'Thinking...' : 'Run Command'}</span>
+                <span>{isThinking ? 'Thinking...' : 'Run'}</span>
               </button>
             </div>
           </form>

@@ -74,6 +74,14 @@ class PersonalProductivityStore(private val context: Context) {
         return removed
     }
 
+    fun deleteNoteById(id: String): Boolean {
+        val current = loadNotes()
+        val remaining = current.filterNot { it.id == id }
+        if (remaining.size == current.size) return false
+        saveNotes(remaining)
+        return true
+    }
+
     fun searchNotes(query: String): List<SavedNoteItem> {
         val q = query.trim().lowercase(Locale.ROOT)
         if (q.isBlank()) return emptyList()

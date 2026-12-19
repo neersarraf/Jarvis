@@ -40,7 +40,10 @@ data class VoiceProfileConfig(
     val hdNaturalVoicePreferred: Boolean = true,
     val hybridCloudUrl: String = VoiceProfileManager.DEFAULT_CLOUD_URL,
     val hybridCloudEnabled: Boolean = true,
-    val drivingAutoAnnounceEnabled: Boolean = true
+    val drivingAutoAnnounceEnabled: Boolean = true,
+    val aiDepthMode: String = "auto",
+    val aiPersona: String = "companion",
+    val expressiveVoiceEnabled: Boolean = true
 )
 
 class VoiceProfileManager(context: Context) {
@@ -69,7 +72,10 @@ class VoiceProfileManager(context: Context) {
             hdNaturalVoicePreferred = prefs.getBoolean(KEY_HD_NATURAL_VOICE, true),
             hybridCloudUrl = rawCloudUrl.ifBlank { DEFAULT_CLOUD_URL },
             hybridCloudEnabled = prefs.getBoolean(KEY_CLOUD_ENABLED, true),
-            drivingAutoAnnounceEnabled = prefs.getBoolean(KEY_DRIVING_ANNOUNCE, true)
+            drivingAutoAnnounceEnabled = prefs.getBoolean(KEY_DRIVING_ANNOUNCE, true),
+            aiDepthMode = prefs.getString(KEY_AI_DEPTH, "auto")?.trim()?.ifBlank { "auto" } ?: "auto",
+            aiPersona = prefs.getString(KEY_AI_PERSONA, "companion")?.trim()?.ifBlank { "companion" } ?: "companion",
+            expressiveVoiceEnabled = prefs.getBoolean(KEY_EXPRESSIVE_VOICE, true)
         )
     }
 
@@ -95,6 +101,9 @@ class VoiceProfileManager(context: Context) {
             .putString(KEY_CLOUD_URL, cleanedCloudUrl)
             .putBoolean(KEY_CLOUD_ENABLED, config.hybridCloudEnabled)
             .putBoolean(KEY_DRIVING_ANNOUNCE, config.drivingAutoAnnounceEnabled)
+            .putString(KEY_AI_DEPTH, config.aiDepthMode.trim().ifBlank { "auto" })
+            .putString(KEY_AI_PERSONA, config.aiPersona.trim().ifBlank { "companion" })
+            .putBoolean(KEY_EXPRESSIVE_VOICE, config.expressiveVoiceEnabled)
             .apply()
     }
 
@@ -248,6 +257,9 @@ class VoiceProfileManager(context: Context) {
         private const val KEY_CLOUD_URL = "hybrid_cloud_url"
         private const val KEY_CLOUD_ENABLED = "hybrid_cloud_enabled"
         private const val KEY_DRIVING_ANNOUNCE = "driving_auto_announce_enabled"
+        private const val KEY_AI_DEPTH = "ai_depth_mode"
+        private const val KEY_AI_PERSONA = "ai_persona_mode"
+        private const val KEY_EXPRESSIVE_VOICE = "expressive_voice_enabled"
         private const val DEFAULT_GREETING = "Yes Boss"
         private const val DEFAULT_LOCALE = "en-IN"
         private const val DEFAULT_SIM1 = "Personal"

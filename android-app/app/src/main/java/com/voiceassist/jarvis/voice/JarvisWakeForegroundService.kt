@@ -453,8 +453,10 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
                     greetingPrefix = cfg.greetingPrefix,
                     gender = cfg.gender,
                     locale = cfg.speechLocaleTag,
-                    recentTurns = recentBgTurns.takeLast(8),
-                    deviceSnapshot = snapshot
+                    recentTurns = recentBgTurns.takeLast(16),
+                    deviceSnapshot = snapshot,
+                    depthMode = cfg.aiDepthMode,
+                    persona = cfg.aiPersona
                 )
                 if (plan != null) {
                     val ytQuery = commandEngine.extractYoutubeQueryFromAiPlan(plan)
@@ -465,7 +467,7 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
                     }
                     val result = commandEngine.executeAiPlan(plan, directYtUrl)
                     recordBgTurn(utterance, result.spokenText)
-                    finishCommandOutput(result)
+                    finishCommandOutput(result, voiceStyleHint = plan.voiceStyleHint)
                 } else {
                     runLocalBackgroundCommand(utterance)
                 }
@@ -479,18 +481,21 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
     private fun runLocalBackgroundCommand(utterance: String) {
         val result = commandEngine.execute(utterance)
         recordBgTurn(utterance, result.spokenText)
-        finishCommandOutput(result)
+        finishCommandOutput(result, voiceStyleHint = "")
     }
 
     private fun recordBgTurn(utterance: String, reply: String) {
         if (utterance.isBlank() || reply.isBlank()) return
         recentBgTurns.add(utterance to reply)
-        if (recentBgTurns.size > 8) {
+        if (recentBgTurns.size > 16) {
             recentBgTurns.removeAt(0)
         }
     }
 
-    private fun finishCommandOutput(result: com.voiceassist.jarvis.engine.JarvisActionOutput) {
+    private fun finishCommandOutput(
+        result: com.voiceassist.jarvis.engine.JarvisActionOutput,
+        voiceStyleHint: String = ""
+    ) {
         if (result.requestsCameraVision) {
             profileManager.playCue(SoundCue.CONFIRM)
             val openVision = Intent(this, SetupActivity::class.java).apply {
@@ -530,7 +535,11 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
             accentHex = if (result.success) "#10B981" else "#F59E0B",
             autoDismissMs = if (result.autoListenFollowUp) 0L else 2800L
         )
-        speakBackground(result.spokenText, listenAfter = result.autoListenFollowUp)
+        speakBackground(
+            text = result.spokenText,
+            listenAfter = result.autoListenFollowUp,
+            voiceStyleHint = voiceStyleHint
+        )
     }
 
     private fun showOverlayIfEnabled(
@@ -553,17 +562,22 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
         )
     }
 
-    private fun speakBackground(text: String, listenAfter: Boolean) {
+    private fun speakBackground(text: String, listenAfter: Boolean, voiceStyleHint: String = "") {
         val cfg = profileManager.load()
         val uttId = if (listenAfter) UTT_LISTEN_COMMAND else UTT_NORMAL
+        // Keep tiny wake ack ("Yes Boss, bataiye") ultra-instant via local TTS,
+        // while using expressive Gemini 3.8 HD Neural Voice for all real conversational replies (even when auto-listening after!).
+        val isTinyWakeAck = listenAfter && text.length <= 28
 
-        if (!listenAfter && cfg.hybridCloudEnabled && cfg.hdNaturalVoicePreferred && cfg.hybridCloudUrl.startsWith("https://")) {
+        if (!isTinyWakeAck && cfg.hybridCloudEnabled && cfg.hdNaturalVoicePreferred && cfg.hybridCloudUrl.startsWith("https://")) {
             serviceScope.launch {
                 val played = cloudBridge.speakWithHdVoice(
                     baseUrl = cfg.hybridCloudUrl,
                     text = text,
                     gender = cfg.gender,
                     locale = cfg.speechLocaleTag,
+                    voiceStyleHint = voiceStyleHint,
+                    expressiveMode = cfg.expressiveVoiceEnabled,
                     onComplete = { handleTtsFinished(uttId) }
                 )
                 if (!played) speakLocalTts(text, uttId)

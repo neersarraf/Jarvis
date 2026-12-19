@@ -26,6 +26,13 @@ data class CloudTranslationResponse(
     val targetLocaleTag: String
 )
 
+data class CloudFileAnalysisResponse(
+    val documentType: String,
+    val spokenSummary: String,
+    val keyPoints: List<String>,
+    val actionItems: List<String>
+)
+
 data class AiPlannedAction(
     val type: String,
     val target: String = "",
@@ -55,6 +62,12 @@ data class AiPlannedAction(
     val targetLanguage: String = ""
 )
 
+data class AiAutoMemoryItem(
+    val key: String,
+    val fact: String,
+    val category: String = "personal"
+)
+
 data class AiBrainResponse(
     val mode: String,
     val spokenReply: String,
@@ -63,7 +76,11 @@ data class AiBrainResponse(
     val needsFollowUpMic: Boolean,
     val quickReplies: List<String>,
     val actions: List<AiPlannedAction>,
-    val sources: List<Pair<String, String>>
+    val sources: List<Pair<String, String>>,
+    val detectedEmotion: String = "calm",
+    val voiceStyleHint: String = "",
+    val autoMemories: List<AiAutoMemoryItem> = emptyList(),
+    val heardTranscript: String = ""
 )
 
 /**
@@ -79,6 +96,33 @@ class JarvisCloudBridge(private val context: Context) {
     private var activePlayer: MediaPlayer? = null
     private val cacheDir = File(context.cacheDir, "jarvis_hd_tts").apply { mkdirs() }
 
+    suspend fun checkServerHealth(baseUrl: String): String? = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (cleanBase.isBlank() || !cleanBase.startsWith("https://")) return@withContext null
+        runCatching {
+            val conn = (URL("$cleanBase/api/health").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 3500
+                readTimeout = 5000
+            }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@withContext null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            val json = JSONObject(body)
+            val ok = json.optBoolean("ok", false)
+            val geminiReady = json.optBoolean("geminiConfigured", false)
+            if (!ok) return@withContext null
+            if (geminiReady) {
+                "ONLINE · Gemini 4 AI Brain, Live Call, 70+ Interpreter, Search & PDF Reader READY!"
+            } else {
+                "Server reached, lekin Gemini API key configured nahi hai."
+            }
+        }.getOrNull()
+    }
+
     suspend fun understandWithAi(
         baseUrl: String,
         utterance: String,
@@ -87,7 +131,9 @@ class JarvisCloudBridge(private val context: Context) {
         gender: VoiceGender,
         locale: String,
         recentTurns: List<Pair<String, String>>,
-        deviceSnapshot: JSONObject
+        deviceSnapshot: JSONObject,
+        depthMode: String = "auto",
+        persona: String = "companion"
     ): AiBrainResponse? = withContext(Dispatchers.IO) {
         val cleanBase = baseUrl.trim().trimEnd('/')
         if (cleanBase.isBlank() || !cleanBase.startsWith("https://") || utterance.isBlank()) {
@@ -97,27 +143,29 @@ class JarvisCloudBridge(private val context: Context) {
         runCatching {
             val conn = (URL("$cleanBase/api/assistant/understand").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 2500
-                readTimeout = 10000
+                connectTimeout = 3000
+                readTimeout = 18000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
             }
 
             val turnsArray = JSONArray()
-            for ((u, r) in recentTurns.takeLast(8)) {
+            for ((u, r) in recentTurns.takeLast(16)) {
                 turnsArray.put(JSONObject().apply {
-                    put("utterance", u.take(180))
-                    put("reply", r.take(240))
+                    put("utterance", u.take(200))
+                    put("reply", r.take(280))
                 })
             }
 
             val payload = JSONObject().apply {
-                put("utterance", utterance.take(500))
+                put("utterance", utterance.take(800))
                 put("assistantName", assistantName)
                 put("greetingPrefix", greetingPrefix)
                 put("greetingMode", if (greetingPrefix.isBlank()) "off" else "always")
                 put("gender", gender.id)
                 put("locale", locale)
+                put("depthMode", depthMode)
+                put("persona", persona)
                 put("recentTurns", turnsArray)
                 put("deviceSnapshot", deviceSnapshot)
             }
@@ -131,86 +179,173 @@ class JarvisCloudBridge(private val context: Context) {
 
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             conn.disconnect()
-
-            val root = JSONObject(body)
-            if (!root.optBoolean("ok", false)) return@withContext null
-            val plan = root.optJSONObject("plan") ?: return@withContext null
-            val spokenReply = plan.optString("spokenReply").trim()
-            if (spokenReply.isBlank()) return@withContext null
-
-            val quickReplies = mutableListOf<String>()
-            val qrArr = plan.optJSONArray("quickReplies")
-            if (qrArr != null) {
-                for (i in 0 until qrArr.length()) {
-                    val q = qrArr.optString(i).trim()
-                    if (q.isNotBlank()) quickReplies.add(q)
-                }
-            }
-
-            val sources = mutableListOf<Pair<String, String>>()
-            val srcArr = plan.optJSONArray("sources")
-            if (srcArr != null) {
-                for (i in 0 until srcArr.length()) {
-                    val item = srcArr.optJSONObject(i) ?: continue
-                    val title = item.optString("title").trim()
-                    val url = item.optString("url").trim()
-                    if (title.isNotBlank() && url.isNotBlank()) {
-                        sources.add(title to url)
-                    }
-                }
-            }
-
-            val actions = mutableListOf<AiPlannedAction>()
-            val actArr = plan.optJSONArray("actions")
-            if (actArr != null) {
-                for (i in 0 until actArr.length()) {
-                    val a = actArr.optJSONObject(i) ?: continue
-                    val type = a.optString("type").trim()
-                    if (type.isBlank()) continue
-                    actions.add(
-                        AiPlannedAction(
-                            type = type,
-                            target = a.optString("target").trim(),
-                            message = a.optString("message").trim(),
-                            subject = a.optString("subject").trim(),
-                            appName = a.optString("appName").trim(),
-                            query = a.optString("query").trim(),
-                            mood = a.optString("mood").trim(),
-                            source = a.optString("source", "auto").trim().ifBlank { "auto" },
-                            enabled = if (a.has("enabled") && !a.isNull("enabled")) a.optBoolean("enabled") else null,
-                            mode = a.optString("mode").trim(),
-                            percent = if (a.has("percent") && !a.isNull("percent")) a.optInt("percent") else null,
-                            amount = if (a.has("amount") && !a.isNull("amount")) a.optDouble("amount") else null,
-                            delayMinutes = if (a.has("delayMinutes") && !a.isNull("delayMinutes")) a.optInt("delayMinutes") else null,
-                            hour24 = if (a.has("hour24") && !a.isNull("hour24")) a.optInt("hour24") else null,
-                            minute = if (a.has("minute") && !a.isNull("minute")) a.optInt("minute") else null,
-                            seconds = if (a.has("seconds") && !a.isNull("seconds")) a.optInt("seconds") else null,
-                            label = a.optString("label").trim(),
-                            category = a.optString("category").trim(),
-                            panel = a.optString("panel").trim(),
-                            frontCamera = a.optBoolean("frontCamera", false),
-                            speakerphone = a.optBoolean("speakerphone", false),
-                            simHint = a.optString("simHint").trim(),
-                            platform = a.optString("platform").trim(),
-                            nearby = a.optBoolean("nearby", false),
-                            routine = a.optString("routine").trim(),
-                            targetLanguage = a.optString("targetLanguage").trim()
-                        )
-                    )
-                }
-            }
-
-            AiBrainResponse(
-                mode = plan.optString("mode", "conversation").trim(),
-                spokenReply = spokenReply,
-                statusBadge = plan.optString("statusBadge", "AI · Assistant").trim(),
-                needsLiveSearch = plan.optBoolean("needsLiveSearch", false),
-                needsFollowUpMic = plan.optBoolean("needsFollowUpMic", false),
-                quickReplies = quickReplies.take(3),
-                actions = actions.take(3),
-                sources = sources.take(4)
-            )
+            parseAiBrainResponseJson(body)
         }.getOrNull()
+    }
+
+    /**
+     * Direct Multimodal Audio-to-Brain (/api/assistant/understand-audio):
+     * Sends raw 16kHz WAV speech directly to Gemini so it hears whispers, background noise,
+     * Indian Hinglish, AND vocal emotion with zero lossy ASR middleman!
+     */
+    suspend fun understandAudioWithAi(
+        baseUrl: String,
+        wavBase64: String,
+        assistantName: String,
+        greetingPrefix: String,
+        gender: VoiceGender,
+        locale: String,
+        recentTurns: List<Pair<String, String>>,
+        deviceSnapshot: JSONObject,
+        depthMode: String = "auto",
+        persona: String = "companion"
+    ): AiBrainResponse? = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (cleanBase.isBlank() || !cleanBase.startsWith("https://") || wavBase64.length < 100) {
+            return@withContext null
+        }
+
+        runCatching {
+            val conn = (URL("$cleanBase/api/assistant/understand-audio").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 3500
+                readTimeout = 20000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+
+            val turnsArray = JSONArray()
+            for ((u, r) in recentTurns.takeLast(16)) {
+                turnsArray.put(JSONObject().apply {
+                    put("utterance", u.take(200))
+                    put("reply", r.take(280))
+                })
+            }
+
+            val payload = JSONObject().apply {
+                put("audioBase64", wavBase64)
+                put("mimeType", "audio/wav")
+                put("assistantName", assistantName)
+                put("greetingPrefix", greetingPrefix)
+                put("greetingMode", if (greetingPrefix.isBlank()) "off" else "always")
+                put("gender", gender.id)
+                put("locale", locale)
+                put("depthMode", depthMode)
+                put("persona", persona)
+                put("recentTurns", turnsArray)
+                put("deviceSnapshot", deviceSnapshot)
+            }
+
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@withContext null
+            }
+
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            parseAiBrainResponseJson(body)
+        }.getOrNull()
+    }
+
+    private fun parseAiBrainResponseJson(body: String): AiBrainResponse? {
+        val root = JSONObject(body)
+        if (!root.optBoolean("ok", false)) return null
+        val plan = root.optJSONObject("plan") ?: return null
+        val spokenReply = plan.optString("spokenReply").trim()
+        if (spokenReply.isBlank()) return null
+
+        val quickReplies = mutableListOf<String>()
+        val qrArr = plan.optJSONArray("quickReplies")
+        if (qrArr != null) {
+            for (i in 0 until qrArr.length()) {
+                val q = qrArr.optString(i).trim()
+                if (q.isNotBlank()) quickReplies.add(q)
+            }
+        }
+
+        val sources = mutableListOf<Pair<String, String>>()
+        val srcArr = plan.optJSONArray("sources")
+        if (srcArr != null) {
+            for (i in 0 until srcArr.length()) {
+                val item = srcArr.optJSONObject(i) ?: continue
+                val title = item.optString("title").trim()
+                val url = item.optString("url").trim()
+                if (title.isNotBlank() && url.isNotBlank()) {
+                    sources.add(title to url)
+                }
+            }
+        }
+
+        val autoMemories = mutableListOf<AiAutoMemoryItem>()
+        val memArr = plan.optJSONArray("autoMemories")
+        if (memArr != null) {
+            for (i in 0 until memArr.length()) {
+                val m = memArr.optJSONObject(i) ?: continue
+                val key = m.optString("key").trim()
+                val fact = m.optString("fact").trim()
+                val category = m.optString("category", "personal").trim().ifBlank { "personal" }
+                if (key.isNotBlank() && fact.isNotBlank()) {
+                    autoMemories.add(AiAutoMemoryItem(key = key, fact = fact, category = category))
+                }
+            }
+        }
+
+        val actions = mutableListOf<AiPlannedAction>()
+        val actArr = plan.optJSONArray("actions")
+        if (actArr != null) {
+            for (i in 0 until actArr.length()) {
+                val a = actArr.optJSONObject(i) ?: continue
+                val type = a.optString("type").trim()
+                if (type.isBlank()) continue
+                actions.add(
+                    AiPlannedAction(
+                        type = type,
+                        target = a.optString("target").trim(),
+                        message = a.optString("message").trim(),
+                        subject = a.optString("subject").trim(),
+                        appName = a.optString("appName").trim(),
+                        query = a.optString("query").trim(),
+                        mood = a.optString("mood").trim(),
+                        source = a.optString("source", "auto").trim().ifBlank { "auto" },
+                        enabled = if (a.has("enabled") && !a.isNull("enabled")) a.optBoolean("enabled") else null,
+                        mode = a.optString("mode").trim(),
+                        percent = if (a.has("percent") && !a.isNull("percent")) a.optInt("percent") else null,
+                        amount = if (a.has("amount") && !a.isNull("amount")) a.optDouble("amount") else null,
+                        delayMinutes = if (a.has("delayMinutes") && !a.isNull("delayMinutes")) a.optInt("delayMinutes") else null,
+                        hour24 = if (a.has("hour24") && !a.isNull("hour24")) a.optInt("hour24") else null,
+                        minute = if (a.has("minute") && !a.isNull("minute")) a.optInt("minute") else null,
+                        seconds = if (a.has("seconds") && !a.isNull("seconds")) a.optInt("seconds") else null,
+                        label = a.optString("label").trim(),
+                        category = a.optString("category").trim(),
+                        panel = a.optString("panel").trim(),
+                        frontCamera = a.optBoolean("frontCamera", false),
+                        speakerphone = a.optBoolean("speakerphone", false),
+                        simHint = a.optString("simHint").trim(),
+                        platform = a.optString("platform").trim(),
+                        nearby = a.optBoolean("nearby", false),
+                        routine = a.optString("routine").trim(),
+                        targetLanguage = a.optString("targetLanguage").trim()
+                    )
+                )
+            }
+        }
+
+        return AiBrainResponse(
+            mode = plan.optString("mode", "conversation").trim(),
+            spokenReply = spokenReply,
+            statusBadge = plan.optString("statusBadge", "AI · Assistant").trim(),
+            needsLiveSearch = plan.optBoolean("needsLiveSearch", false),
+            needsFollowUpMic = plan.optBoolean("needsFollowUpMic", false),
+            quickReplies = quickReplies.take(3),
+            actions = actions.take(5),
+            sources = sources.take(4),
+            detectedEmotion = plan.optString("detectedEmotion", "calm").trim(),
+            voiceStyleHint = plan.optString("voiceStyleHint").trim(),
+            autoMemories = autoMemories.take(2),
+            heardTranscript = plan.optString("heardTranscript").trim()
+        )
     }
 
     suspend fun analyzePhotoWithVision(
@@ -249,6 +384,74 @@ class JarvisCloudBridge(private val context: Context) {
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             conn.disconnect()
             JSONObject(body).optString("answer").trim().ifBlank { null }
+        }.getOrNull()
+    }
+
+    suspend fun analyzeFileWithAi(
+        baseUrl: String,
+        fileBase64: String,
+        mimeType: String,
+        fileName: String,
+        prompt: String,
+        assistantName: String,
+        locale: String
+    ): CloudFileAnalysisResponse? = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (cleanBase.isBlank() || !cleanBase.startsWith("https://") || fileBase64.isBlank()) {
+            return@withContext null
+        }
+
+        runCatching {
+            val conn = (URL("$cleanBase/api/assistant/analyze-file").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 4000
+                readTimeout = 28000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val payload = JSONObject().apply {
+                put("fileBase64", fileBase64)
+                put("mimeType", mimeType)
+                put("fileName", fileName.take(120))
+                put("prompt", prompt.take(360))
+                put("assistantName", assistantName)
+                put("locale", locale)
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@withContext null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            val json = JSONObject(body)
+            val summary = json.optString("spokenSummary").trim()
+            if (summary.isBlank()) return@withContext null
+
+            val keyPoints = mutableListOf<String>()
+            val kpArr = json.optJSONArray("keyPoints")
+            if (kpArr != null) {
+                for (i in 0 until kpArr.length()) {
+                    val item = kpArr.optString(i).trim()
+                    if (item.isNotBlank()) keyPoints.add(item)
+                }
+            }
+
+            val actionItems = mutableListOf<String>()
+            val actArr = json.optJSONArray("actionItems")
+            if (actArr != null) {
+                for (i in 0 until actArr.length()) {
+                    val item = actArr.optString(i).trim()
+                    if (item.isNotBlank()) actionItems.add(item)
+                }
+            }
+
+            CloudFileAnalysisResponse(
+                documentType = json.optString("documentType", "Document").trim(),
+                spokenSummary = summary,
+                keyPoints = keyPoints.take(6),
+                actionItems = actionItems.take(5)
+            )
         }.getOrNull()
     }
 
@@ -382,6 +585,8 @@ class JarvisCloudBridge(private val context: Context) {
         text: String,
         gender: VoiceGender,
         locale: String,
+        voiceStyleHint: String = "",
+        expressiveMode: Boolean = true,
         onComplete: (() -> Unit)? = null
     ): Boolean {
         val cleanBase = baseUrl.trim().trimEnd('/')
@@ -390,7 +595,7 @@ class JarvisCloudBridge(private val context: Context) {
         }
 
         val wavFile = withContext(Dispatchers.IO) {
-            fetchOrCacheWav(cleanBase, text, gender, locale)
+            fetchOrCacheWav(cleanBase, text, gender, locale, voiceStyleHint, expressiveMode)
         } ?: return false
 
         return withContext(Dispatchers.Main) {
@@ -446,28 +651,32 @@ class JarvisCloudBridge(private val context: Context) {
         cleanBase: String,
         text: String,
         gender: VoiceGender,
-        locale: String
+        locale: String,
+        voiceStyleHint: String,
+        expressiveMode: Boolean
     ): File? {
-        val key = sha1Hex("${gender.id}|$locale|${text.trim()}")
+        val key = sha1Hex("${gender.id}|$locale|$expressiveMode|${voiceStyleHint.take(40)}|${text.trim()}")
         val cached = File(cacheDir, "$key.wav")
         if (cached.exists() && cached.length() > 200) {
             return cached
         }
 
         return runCatching {
-            val presetId = if (gender == VoiceGender.FEMALE) "female_ananya" else "male_aarav"
+            val presetId = if (gender == VoiceGender.FEMALE) "friday_kore_natural" else "jarvis_charon_natural"
             val conn = (URL("$cleanBase/api/assistant/tts").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 2000
-                readTimeout = 10000
+                connectTimeout = 2500
+                readTimeout = 14000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
             }
             val payload = JSONObject().apply {
-                put("text", text.take(450))
+                put("text", text.take(650))
                 put("gender", gender.id)
                 put("presetId", presetId)
                 put("locale", locale)
+                if (voiceStyleHint.isNotBlank()) put("voiceStyleHint", voiceStyleHint.take(160))
+                put("expressiveMode", expressiveMode)
             }
             conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
 

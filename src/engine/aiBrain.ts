@@ -1,4 +1,16 @@
 export type AiBrainMode = 'action' | 'multi_action' | 'live_search' | 'conversation';
+export type AiBrainDepthMode = 'auto' | 'fast' | 'deep' | 'max';
+export type AiThinkingLevel = 'low' | 'medium' | 'high' | 'xhigh';
+export type AiPersonaMode = 'companion' | 'executive' | 'tutor' | 'coder' | 'wellness';
+export type DetectedUserEmotion =
+  | 'calm'
+  | 'happy'
+  | 'stressed'
+  | 'tired'
+  | 'urgent'
+  | 'curious'
+  | 'playful'
+  | 'frustrated';
 
 export type AiActionType =
   | 'call'
@@ -81,6 +93,12 @@ export interface AiBrainSource {
   url: string;
 }
 
+export interface AiAutoMemory {
+  key: string;
+  fact: string;
+  category: string;
+}
+
 export interface AiBrainPlan {
   mode: AiBrainMode;
   spokenReply: string;
@@ -91,6 +109,11 @@ export interface AiBrainPlan {
   quickReplies: string[];
   actions: AiPlannedAction[];
   sources: AiBrainSource[];
+  detectedEmotion: DetectedUserEmotion;
+  voiceStyleHint: string;
+  autoMemories: AiAutoMemory[];
+  thinkingLevelUsed?: AiThinkingLevel;
+  heardTranscript?: string;
 }
 
 export const VALID_AI_ACTION_TYPES = new Set<AiActionType>([
@@ -141,6 +164,44 @@ export const VALID_AI_ACTION_TYPES = new Set<AiActionType>([
   'draft_message',
 ]);
 
+const VALID_EMOTIONS = new Set<DetectedUserEmotion>([
+  'calm',
+  'happy',
+  'stressed',
+  'tired',
+  'urgent',
+  'curious',
+  'playful',
+  'frustrated',
+]);
+
+export function chooseAdaptiveThinkingLevel(
+  utterance: string,
+  depthMode: AiBrainDepthMode = 'auto'
+): AiThinkingLevel {
+  if (depthMode === 'fast') return 'low';
+  if (depthMode === 'deep') return 'high';
+  if (depthMode === 'max') return 'xhigh';
+
+  const text = utterance.trim().toLowerCase();
+  if (!text) return 'low';
+
+  // Deep reasoning triggers: planning, coding, math, interview prep, career, detailed explanation, multi-step chains
+  const deepPattern =
+    /\b(plan|itinerary|strategy|roadmap|code|coding|program|debug|algorithm|math|calculate|solve|compare|difference|pros and cons|interview|resume|business|invest|career|essay|speech|script|story|deep think|detail me|samjhao|explain|kyu|kyun|kaise hota|step by step|analyze|review|advice|confused|depressed|tension|stress|help me decide)\b/;
+
+  const multiClausePattern = /\b(aur|and|phir|then|saath me|also|plus|ke baad)\b/g;
+  const multiClauseMatches = text.match(multiClausePattern)?.length ?? 0;
+
+  if (deepPattern.test(text) || text.length >= 150) {
+    return 'high';
+  }
+  if (multiClauseMatches >= 2 || text.length >= 85) {
+    return 'medium';
+  }
+  return 'low';
+}
+
 export const AI_BRAIN_JSON_SCHEMA = {
   type: 'object',
   properties: {
@@ -148,16 +209,31 @@ export const AI_BRAIN_JSON_SCHEMA = {
       type: 'string',
       enum: ['action', 'multi_action', 'live_search', 'conversation'],
       description:
-        'Use action for 1 device action, multi_action for 2-3 actions, live_search when real-time internet search is needed, conversation for advice/chat/knowledge.',
+        'Use action for 1 device action, multi_action for 2-5 chained actions, live_search when real-time internet search is needed, conversation for advice/chat/knowledge.',
+    },
+    heardTranscript: {
+      type: 'string',
+      description:
+        'When audio input was provided, the clean verbatim transcript of what the user actually spoke (in Roman Hinglish or English). Empty string if input was text.',
     },
     spokenReply: {
       type: 'string',
       description:
-        'Natural, intelligent, warm spoken response in the user language (Hinglish if user spoke Hindi/Hinglish, English if English). Max 2-3 short spoken sentences. No markdown, bullets, asterisks, or emojis.',
+        'Natural, deeply intelligent, warm, human-like spoken response in the user language (natural conversational Hinglish if Hindi/Hinglish, crisp natural English if English). Keep crisp and voice-friendly (1 to 4 natural sentences, longer only if user asked for a detailed explanation). No markdown, bullets, asterisks, or emojis.',
     },
     statusBadge: {
       type: 'string',
-      description: 'Short 2-3 word label like "AI · Torch ON" or "AI · Smart Reply".',
+      description: 'Short 2-3 word label like "AI · Torch ON" or "AI · Deep Answer".',
+    },
+    detectedEmotion: {
+      type: 'string',
+      enum: ['calm', 'happy', 'stressed', 'tired', 'urgent', 'curious', 'playful', 'frustrated'],
+      description: 'Detected emotional tone of the user from their words or voice.',
+    },
+    voiceStyleHint: {
+      type: 'string',
+      description:
+        'Short vocal delivery style instruction for Neural TTS matching the moment (e.g. "Warm, empathetic and comforting", "Bright, enthusiastic and cheerful", "Calm, sharp and executive", "Playful and witty").',
     },
     needsLiveSearch: {
       type: 'boolean',
@@ -178,9 +254,23 @@ export const AI_BRAIN_JSON_SCHEMA = {
       items: { type: 'string' },
       description: 'Up to 3 short natural next-step voice suggestions.',
     },
+    autoMemories: {
+      type: 'array',
+      description:
+        'Up to 2 genuinely useful long-term personal facts the user casually shared (name, city, birthday, vehicle, preference, upcoming trip/interview) that are NOT already saved. Empty array most turns.',
+      items: {
+        type: 'object',
+        properties: {
+          key: { type: 'string' },
+          fact: { type: 'string' },
+          category: { type: 'string' },
+        },
+        required: ['key', 'fact'],
+      },
+    },
     actions: {
       type: 'array',
-      description: '0 to 3 concrete phone actions to execute right now.',
+      description: '0 to 5 concrete phone actions to execute right now in logical order.',
       items: {
         type: 'object',
         properties: {
@@ -222,6 +312,8 @@ export const AI_BRAIN_JSON_SCHEMA = {
     'mode',
     'spokenReply',
     'statusBadge',
+    'detectedEmotion',
+    'voiceStyleHint',
     'needsLiveSearch',
     'searchQuery',
     'needsFollowUpMic',
@@ -260,7 +352,7 @@ export function normalizeAiBrainPlan(raw: unknown, fallbackReply = ''): AiBrainP
   const rawActions = Array.isArray(obj.actions) ? obj.actions : [];
   const actions: AiPlannedAction[] = [];
 
-  for (const item of rawActions.slice(0, 3)) {
+  for (const item of rawActions.slice(0, 5)) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
     const type = cleanId(rec.type, 40) as AiActionType;
@@ -358,8 +450,29 @@ export function normalizeAiBrainPlan(raw: unknown, fallbackReply = ''): AiBrainP
     .filter((s): s is AiBrainSource => Boolean(s))
     .slice(0, 4);
 
+  const rawAutoMemories = Array.isArray(obj.autoMemories) ? obj.autoMemories : [];
+  const autoMemories: AiAutoMemory[] = rawAutoMemories
+    .map((m) => {
+      if (!m || typeof m !== 'object') return null;
+      const rec = m as Record<string, unknown>;
+      const key = cleanText(rec.key, 60);
+      const fact = cleanText(rec.fact, 200);
+      const category = cleanId(rec.category, 24) || 'personal';
+      return key && fact ? { key, fact, category } : null;
+    })
+    .filter((m): m is AiAutoMemory => Boolean(m))
+    .slice(0, 2);
+
+  const rawEmotion = cleanId(obj.detectedEmotion, 20).toLowerCase() as DetectedUserEmotion;
+  const detectedEmotion: DetectedUserEmotion = VALID_EMOTIONS.has(rawEmotion)
+    ? rawEmotion
+    : 'calm';
+
+  const voiceStyleHint = cleanText(obj.voiceStyleHint, 160);
+  const heardTranscript = cleanText(obj.heardTranscript, 500);
+
   const spokenReply =
-    cleanText(obj.spokenReply, 600) ||
+    cleanText(obj.spokenReply, 900) ||
     fallbackReply ||
     'Ji Boss, main sun raha hoon. Bataiye kya madad karoon?';
 
@@ -373,6 +486,15 @@ export function normalizeAiBrainPlan(raw: unknown, fallbackReply = ''): AiBrainP
           ? 'AI · Live Search'
           : 'AI · Assistant');
 
+  const rawThinking = cleanId(obj.thinkingLevelUsed, 12).toLowerCase();
+  const thinkingLevelUsed: AiThinkingLevel | undefined =
+    rawThinking === 'low' ||
+    rawThinking === 'medium' ||
+    rawThinking === 'high' ||
+    rawThinking === 'xhigh'
+      ? rawThinking
+      : undefined;
+
   return {
     mode,
     spokenReply,
@@ -383,5 +505,10 @@ export function normalizeAiBrainPlan(raw: unknown, fallbackReply = ''): AiBrainP
     quickReplies,
     actions,
     sources,
+    detectedEmotion,
+    voiceStyleHint,
+    autoMemories,
+    thinkingLevelUsed,
+    heardTranscript: heardTranscript || undefined,
   };
 }

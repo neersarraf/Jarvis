@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Cloud, Code2, Download, Lock, ShieldCheck, Smartphone, Sparkles } from 'lucide-react';
+import { Cloud, Code2, Download, Lock, PhoneCall, ShieldCheck, Smartphone, Sparkles } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { buildAndroidProjectFiles } from './data/androidProjectFiles';
 import { dispatchVoiceCommand, resolveContact } from './engine/commandDispatcher';
@@ -104,9 +104,11 @@ import {
   searchLiveWithJarvis,
   synthesizeRealisticSpeech,
   translateWithJarvis,
+  understandAudioWithJarvisAi,
   understandWithJarvisAi,
   type GroundedSearchSource,
 } from './services/jarvisApi';
+import type { AiBrainDepthMode, AiBrainPlan, AiPersonaMode } from './engine/aiBrain';
 import {
   computeReminderDueAtMs,
   formatExpenseSummary,
@@ -144,6 +146,7 @@ import { KotlinSourceExplorer } from './components/KotlinSourceExplorer';
 import { LockMatrixView } from './components/LockMatrixView';
 import { PermissionsGuideView } from './components/PermissionsGuideView';
 import { SuperAssistantSuite } from './components/SuperAssistantSuite';
+import { LiveVoiceCallStudio, type LiveToolCallEvent } from './components/LiveVoiceCallStudio';
 import type { PhoneScreenState } from './components/PhoneEmulator';
 import {
   SimulatorWorkspace,
@@ -151,7 +154,7 @@ import {
   type SpeechLocale,
 } from './components/SimulatorWorkspace';
 
-type WorkspaceView = 'simulator' | 'suite' | 'source' | 'matrix' | 'permissions';
+type WorkspaceView = 'simulator' | 'live' | 'suite' | 'source' | 'matrix' | 'permissions';
 
 const STORAGE_KEYS = {
   contacts: 'voiceassist_contacts_v2',
@@ -201,6 +204,12 @@ function loadFromStorage<T>(key: string, fallback: T): T {
 export default function App() {
   const [activeView, setActiveView] = useState<WorkspaceView>('simulator');
   const [brainMode, setBrainMode] = useState<AssistantBrainMode>('gemini');
+  const [aiDepthMode, setAiDepthMode] = useState<AiBrainDepthMode>('auto');
+  const [aiPersona, setAiPersona] = useState<AiPersonaMode>('companion');
+  const [expressiveVoiceEnabled, setExpressiveVoiceEnabled] = useState(true);
+  const [isStudioMicRecording, setIsStudioMicRecording] = useState(false);
+  const studioRecorderRef = useRef<MediaRecorder | null>(null);
+  const studioAudioChunksRef = useRef<Blob[]>([]);
   const [speechLocale, setSpeechLocale] = useState<SpeechLocale>('en-IN');
   const [lockMode, setLockMode] = useState<DeviceLockMode>('unlocked');
   const [allowLockedCalls, setAllowLockedCalls] = useState(true);
@@ -489,7 +498,7 @@ export default function App() {
   );
 
   const speakFeedback = useCallback(
-    (text: string, overridePresetId?: string) => {
+    (text: string, overridePresetId?: string, voiceStyleHint?: string) => {
       if (typeof window === 'undefined') return;
       ttsAbortRef.current?.abort();
       ttsAbortRef.current = null;
@@ -524,6 +533,8 @@ export default function App() {
           gender: voiceProfile.assistantGender,
           presetId: preset.id,
           locale: speechLocale,
+          voiceStyleHint,
+          expressiveMode: expressiveVoiceEnabled,
           signal: controller.signal,
         })
           .then((res) => {
@@ -557,7 +568,7 @@ export default function App() {
       setIsSynthesizingVoice(false);
       speakWithBrowserFallback(text);
     },
-    [speechLocale, speakWithBrowserFallback, ttsEnabled, voiceProfile]
+    [expressiveVoiceEnabled, speechLocale, speakWithBrowserFallback, ttsEnabled, voiceProfile]
   );
 
   const handleTestVoice = useCallback(
@@ -1506,6 +1517,7 @@ export default function App() {
         quickReplies?: string[];
         youtubeUrl?: string | null;
         searchSources?: GroundedSearchSource[];
+        voiceStyleHint?: string;
       }) => {
         const timestamp = new Date().toTimeString().slice(0, 8);
         setLogs((prev) => [
@@ -1531,7 +1543,7 @@ export default function App() {
         if (voiceProfile.playSuccessChime && !params.isListening) {
           playAssistantChime('success', voiceProfile.soundTheme, voiceProfile.speechVolume);
         }
-        speakFeedback(params.spokenReply);
+        speakFeedback(params.spokenReply, undefined, params.voiceStyleHint);
         setActiveOverlay({
           statusLabel: params.statusLabel,
           transcript: utterance,
@@ -2499,8 +2511,10 @@ export default function App() {
           greetingMode: voiceProfile.greetingMode,
           gender: voiceProfile.assistantGender,
           locale: speechLocale,
+          depthMode: aiDepthMode,
+          persona: aiPersona,
           recentTurns: logs
-            .slice(0, 8)
+            .slice(0, 16)
             .reverse()
             .map((l) => ({
               utterance: l.utterance,
@@ -2526,7 +2540,7 @@ export default function App() {
             apps: snapshot.apps.map((a) => a.label),
             notesCount: notes.length,
             reminders: snapshot.reminders.filter((r) => !r.completed).map((r) => r.title),
-            longTermMemories: memories.slice(0, 15).map((m) => ({
+            longTermMemories: memories.slice(0, 20).map((m) => ({
               key: m.key,
               fact: m.fact,
             })),
@@ -2539,6 +2553,27 @@ export default function App() {
         });
 
         setIsThinking(false);
+
+        // Auto-learn any personal facts casually shared during conversation
+        if (aiPlan.autoMemories && aiPlan.autoMemories.length > 0) {
+          for (const autoMem of aiPlan.autoMemories) {
+            const exists = memories.some(
+              (m) =>
+                m.key.toLowerCase() === autoMem.key.toLowerCase() ||
+                m.fact.toLowerCase() === autoMem.fact.toLowerCase()
+            );
+            if (!exists) {
+              const cat = (
+                ['personal', 'family', 'vehicle', 'work', 'preference', 'other'].includes(
+                  autoMem.category
+                )
+                  ? autoMem.category
+                  : inferMemoryCategory(autoMem.fact)
+              ) as MemoryCategory;
+              handleAddMemory(autoMem.key, autoMem.fact, cat);
+            }
+          }
+        }
 
         // Execute any hardware / productivity / navigation actions planned by the AI Brain
         let nextHw: DeviceHardwareState = { ...hardware };
@@ -2895,22 +2930,28 @@ export default function App() {
           return;
         }
 
+        const depthSuffix =
+          aiPlan.thinkingLevelUsed && aiPlan.thinkingLevelUsed !== 'low'
+            ? ` · ${aiPlan.thinkingLevelUsed.toUpperCase()}`
+            : '';
+
         recordJarvisTurn({
           statusLabel:
             aiPlan.sources.length > 0
               ? `${aiPlan.statusBadge} (${aiPlan.sources.length} sources)`
-              : aiPlan.statusBadge,
+              : `${aiPlan.statusBadge}${depthSuffix}`,
           spokenReply: aiPlan.spokenReply,
           stage: aiPlan.needsLiveSearch ? 'OnlineAiBrain.LiveSearch' : 'OnlineAiBrain.Gemini',
           detail:
             executedSteps.length > 0
-              ? `Executed AI plan: ${executedSteps.join(', ')}.`
+              ? `Executed AI plan (${aiPlan.detectedEmotion}): ${executedSteps.join(', ')}.`
               : aiPlan.sources.length > 0
                 ? `Grounded answer with ${aiPlan.sources.length} web sources.`
-                : 'Natural conversational understanding via Online AI Brain.',
+                : `Natural AI (${aiPersona} · ${aiPlan.detectedEmotion}).`,
           source: 'gemini',
           quickReplies: aiPlan.quickReplies,
           searchSources: aiPlan.sources,
+          voiceStyleHint: aiPlan.voiceStyleHint,
         });
       } catch (err) {
         setIsThinking(false);
@@ -3114,6 +3155,277 @@ export default function App() {
     });
     recognition.start();
   };
+
+  // Direct Gemini Neural Studio Mic (Captures noise-suppressed audio -> sends directly to /api/assistant/understand-audio)
+  const handleToggleStudioMic = async () => {
+    if (isStudioMicRecording && studioRecorderRef.current) {
+      studioRecorderRef.current.stop();
+      setIsStudioMicRecording(false);
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setApiError('Direct Studio Audio recording is not supported in this browser.');
+      return;
+    }
+
+    try {
+      setApiError(null);
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      });
+
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : 'audio/mp4';
+
+      const recorder = new MediaRecorder(stream, { mimeType });
+      studioAudioChunksRef.current = [];
+      studioRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) studioAudioChunksRef.current.push(ev.data);
+      };
+
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        studioRecorderRef.current = null;
+        const blob = new Blob(studioAudioChunksRef.current, { type: mimeType.split(';')[0] });
+        if (blob.size < 400) return;
+
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const dataUrl = String(reader.result || '');
+          const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
+          if (!base64) return;
+
+          setIsThinking(true);
+          setActiveOverlay({
+            statusLabel: 'Studio AI Audio Brain...',
+            transcript: 'Listening to your raw voice & tone...',
+            spokenResponse: 'Aapki awaaz aur mood dono samajh raha hoon...',
+            result: null,
+            isListening: false,
+            isThinking: true,
+          });
+
+          void understandAudioWithJarvisAi({
+            audioBase64: base64,
+            mimeType: mimeType.split(';')[0] || 'audio/webm',
+            assistantName: voiceProfile.assistantName,
+            greetingPrefix: voiceProfile.greetingPrefix,
+            greetingMode: voiceProfile.greetingMode,
+            gender: voiceProfile.assistantGender,
+            locale: speechLocale,
+            depthMode: aiDepthMode,
+            persona: aiPersona,
+            recentTurns: logs
+              .slice(0, 16)
+              .reverse()
+              .map((l) => ({ utterance: l.utterance, reply: l.replyText })),
+            deviceSnapshot: {
+              localTime: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
+              batteryPercent: hardware.batteryPct,
+              lockMode,
+              contacts: contacts.map((c) => c.displayName),
+              apps: SEED_APPS.map((a) => a.label),
+              longTermMemories: memories.slice(0, 20).map((m) => ({ key: m.key, fact: m.fact })),
+              monthlyExpensesSummary: formatExpenseSummary(expenses, 'month').spokenReply,
+            },
+          })
+            .then((plan: AiBrainPlan) => {
+              setIsThinking(false);
+              const heard = plan.heardTranscript || '(Voice Audio Command)';
+              setCommandInput(heard);
+
+              // Auto-save learned memories
+              for (const autoMem of plan.autoMemories ?? []) {
+                const exists = memories.some(
+                  (m) => m.key.toLowerCase() === autoMem.key.toLowerCase()
+                );
+                if (!exists) {
+                  handleAddMemory(autoMem.key, autoMem.fact, inferMemoryCategory(autoMem.fact));
+                }
+              }
+
+              // Execute quick hardware/vault actions returned by Audio Brain
+              let nextHw = { ...hardware };
+              let hwChanged = false;
+              for (const act of plan.actions) {
+                if (act.type === 'torch') {
+                  nextHw = { ...nextHw, flashlightOn: act.enabled ?? true };
+                  hwChanged = true;
+                } else if (act.type === 'dnd') {
+                  nextHw = { ...nextHw, dndEnabled: act.enabled ?? true };
+                  hwChanged = true;
+                } else if (act.type === 'brightness') {
+                  nextHw = { ...nextHw, brightnessPct: Math.max(10, Math.min(100, act.percent ?? 40)) };
+                  hwChanged = true;
+                } else if (act.type === 'volume') {
+                  nextHw = { ...nextHw, mediaVolumePct: Math.max(0, Math.min(100, act.percent ?? 60)) };
+                  hwChanged = true;
+                } else if (act.type === 'remember_fact' && (act.message || act.query)) {
+                  const fact = (act.message || act.query || '').trim();
+                  handleAddMemory(act.label || fact.split(/\s+/).slice(0, 4).join(' '), fact, inferMemoryCategory(fact));
+                } else if (act.type === 'schedule_reminder') {
+                  handleScheduleSpeakingReminder(
+                    act.message || act.label || 'Reminder',
+                    computeReminderDueAtMs({
+                      delayMinutes: act.delayMinutes,
+                      hour24: act.hour24,
+                      minute: act.minute,
+                    })
+                  );
+                } else if (act.type === 'log_expense' && Number(act.amount ?? 0) > 0) {
+                  const note = act.message || act.label || 'Expense';
+                  handleAddExpense(Number(act.amount), inferExpenseCategory(note), note);
+                }
+              }
+              if (hwChanged) setHardware(nextHw);
+
+              const ts = new Date().toTimeString().slice(0, 8);
+              setLogs((prev) => [
+                {
+                  id: `${Date.now()}-aud`,
+                  timestamp: ts,
+                  utterance: heard,
+                  replyText: plan.spokenReply,
+                  lockMode,
+                  resultKind: 'ConversationSpoken',
+                  source: 'gemini',
+                  steps: [
+                    {
+                      stage: 'DirectAudioBrain.Gemini',
+                      outcome: 'pass',
+                      detail: `Direct HD Audio (${plan.detectedEmotion}) · ${plan.actions.length} action(s)`,
+                    },
+                  ],
+                },
+                ...prev.slice(0, 29),
+              ]);
+              speakFeedback(plan.spokenReply, undefined, plan.voiceStyleHint);
+              setActiveOverlay({
+                statusLabel: `${plan.statusBadge} · HD Audio`,
+                transcript: heard,
+                spokenResponse: plan.spokenReply,
+                result: null,
+                isListening: false,
+                quickReplies: plan.quickReplies,
+                searchSources: plan.sources,
+              });
+            })
+            .catch((err) => {
+              setIsThinking(false);
+              setApiError(err instanceof Error ? err.message : 'Studio Audio Brain failed.');
+            });
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      if (voiceProfile.playWakeChime) {
+        playAssistantChime('wake', voiceProfile.soundTheme, voiceProfile.speechVolume);
+      }
+      setIsStudioMicRecording(true);
+      setActiveOverlay({
+        statusLabel: 'Studio HD AI Mic Recording...',
+        transcript: 'Boliye — tap "Stop & Send Audio" when done',
+        spokenResponse: '',
+        result: null,
+        isListening: true,
+      });
+      recorder.start();
+    } catch {
+      setApiError('Microphone permission required for HD AI Audio Mic.');
+      setIsStudioMicRecording(false);
+    }
+  };
+
+  // Handle tool calls triggered mid-conversation during a Real-Time Gemini 4 Live Voice Call
+  const handleLiveToolCall = useCallback(
+    (ev: LiveToolCallEvent) => {
+      const args = ev.args;
+      if (ev.name === 'save_personal_memory') {
+        const key = String(args.key || '').trim();
+        const fact = String(args.fact || '').trim();
+        if (fact) {
+          handleAddMemory(key || fact.split(/\s+/).slice(0, 4).join(' '), fact, inferMemoryCategory(fact));
+        }
+        return;
+      }
+      if (ev.name === 'schedule_speaking_reminder') {
+        const title = String(args.title || 'Live Reminder').trim();
+        const mins = Math.max(1, Number(args.delayMinutes || 5));
+        handleScheduleSpeakingReminder(title, computeReminderDueAtMs({ delayMinutes: mins }));
+        return;
+      }
+      if (ev.name === 'log_expense_or_habit') {
+        const kind = String(args.kind || 'expense').toLowerCase();
+        const label = String(args.label || 'Item').trim();
+        if (kind === 'habit') {
+          handleCheckHabitToday(label);
+        } else {
+          const amt = Number(args.amount || 0);
+          if (amt > 0) handleAddExpense(amt, inferExpenseCategory(label), label);
+        }
+        return;
+      }
+      if (ev.name === 'execute_phone_action') {
+        const actionType = String(args.actionType || '').toLowerCase();
+        if (actionType === 'torch') {
+          setHardware((prev) => ({ ...prev, flashlightOn: args.enabled !== false }));
+        } else if (actionType === 'dnd') {
+          setHardware((prev) => ({ ...prev, dndEnabled: args.enabled !== false }));
+        } else if (actionType === 'brightness') {
+          const pct = Math.max(10, Math.min(100, Number(args.valueNumber ?? 35)));
+          setHardware((prev) => ({ ...prev, brightnessPct: pct }));
+        } else if (actionType === 'volume') {
+          const pct = Math.max(0, Math.min(100, Number(args.valueNumber ?? 70)));
+          setHardware((prev) => ({ ...prev, mediaVolumePct: pct }));
+        } else if (actionType === 'add_note' && args.message) {
+          setNotes((prev) => [
+            {
+              id: `note-${Date.now()}`,
+              content: String(args.message),
+              category: 'note',
+              completed: false,
+              createdAt: new Date().toTimeString().slice(0, 5),
+            },
+            ...prev,
+          ]);
+        } else if (actionType === 'set_timer') {
+          const secs = Math.max(5, Number(args.valueNumber ?? 120));
+          setTimers((prev) => [
+            {
+              id: `timer-${Date.now()}`,
+              label: String(args.target || 'Live Timer'),
+              totalSeconds: secs,
+              remainingSeconds: secs,
+              status: 'running',
+            },
+            ...prev,
+          ]);
+        } else if (actionType === 'smart_routine') {
+          const r = String(args.routine || 'sleep').toLowerCase();
+          if (r === 'sleep') {
+            setHardware((prev) => ({ ...prev, dndEnabled: true, brightnessPct: 15, flashlightOn: false }));
+          } else if (r === 'office') {
+            setHardware((prev) => ({ ...prev, dndEnabled: true, ringerMode: 'vibrate' }));
+          } else if (r === 'driving') {
+            setHardware((prev) => ({ ...prev, drivingModeActive: true, mediaVolumePct: 85 }));
+          }
+        }
+      }
+    },
+    [handleAddExpense, handleAddMemory, handleCheckHabitToday, handleScheduleSpeakingReminder]
+  );
 
   const handleTriggerAssist = () => {
     if (voiceProfile.playWakeChime) {
@@ -3395,6 +3707,7 @@ export default function App() {
 
   const navItems: { id: WorkspaceView; label: string; icon: typeof Smartphone }[] = [
     { id: 'simulator', label: 'Live Simulator', icon: Smartphone },
+    { id: 'live', label: 'Live Voice Call', icon: PhoneCall },
     { id: 'suite', label: 'AI Super Suite', icon: Sparkles },
     { id: 'source', label: 'Kotlin Source', icon: Code2 },
     { id: 'matrix', label: 'Lock-Screen Matrix', icon: Lock },
@@ -3502,27 +3815,29 @@ export default function App() {
           {/* Mobile Section Navigation */}
           <nav
             aria-label="Mobile workspace sections"
-            className="grid grid-cols-5 gap-1 border-b border-slate-200 bg-white px-3 py-2 md:hidden"
+            className="grid grid-cols-6 gap-1 border-b border-slate-200 bg-white px-2 py-2 md:hidden"
           >
             {navItems.map((item) => {
               const isActive = activeView === item.id;
               const mobileLabel =
                 item.id === 'simulator'
-                  ? 'Simulator'
-                  : item.id === 'suite'
-                    ? 'AI Suite'
-                    : item.id === 'source'
-                      ? 'Source'
-                      : item.id === 'matrix'
-                        ? 'Matrix'
-                        : 'Setup';
+                  ? 'Sim'
+                  : item.id === 'live'
+                    ? 'Live'
+                    : item.id === 'suite'
+                      ? 'Suite'
+                      : item.id === 'source'
+                        ? 'Code'
+                        : item.id === 'matrix'
+                          ? 'Lock'
+                          : 'Setup';
               return (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => setActiveView(item.id)}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`truncate rounded-md px-1.5 py-2 text-center text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  className={`truncate rounded-md px-1 py-2 text-center text-[11px] font-medium transition-colors whitespace-nowrap ${
                     isActive
                       ? 'bg-emerald-800 text-white'
                       : 'text-slate-600 hover:bg-slate-100'
@@ -3539,6 +3854,15 @@ export default function App() {
               <SimulatorWorkspace
                 brainMode={brainMode}
                 onBrainModeChange={setBrainMode}
+                aiDepthMode={aiDepthMode}
+                onAiDepthModeChange={setAiDepthMode}
+                aiPersona={aiPersona}
+                onAiPersonaChange={setAiPersona}
+                expressiveVoiceEnabled={expressiveVoiceEnabled}
+                onToggleExpressiveVoice={() => setExpressiveVoiceEnabled((v) => !v)}
+                isStudioMicRecording={isStudioMicRecording}
+                onToggleStudioMic={() => void handleToggleStudioMic()}
+                onOpenLiveCall={() => setActiveView('live')}
                 speechLocale={speechLocale}
                 onSpeechLocaleChange={setSpeechLocale}
                 isThinking={isThinking}
@@ -3750,6 +4074,25 @@ export default function App() {
                 onStopVideoRecord={() => {
                   handleStopVideoRecord('Stop & Save Video');
                 }}
+              />
+            )}
+
+            {activeView === 'live' && (
+              <LiveVoiceCallStudio
+                assistantName={voiceProfile.assistantName}
+                assistantGender={voiceProfile.assistantGender}
+                greetingPrefix={voiceProfile.greetingPrefix}
+                speechLocale={speechLocale}
+                defaultVoiceName={
+                  resolveRealisticVoicePreset(
+                    voiceProfile.assistantGender,
+                    voiceProfile.neuralVoicePresetId
+                  ).geminiVoice
+                }
+                persona={aiPersona}
+                onChangePersona={setAiPersona}
+                memories={memories}
+                onLiveToolCall={handleLiveToolCall}
               />
             )}
 

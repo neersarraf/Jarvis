@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AI_BRAIN_JSON_SCHEMA, normalizeAiBrainPlan } from './aiBrain';
+import {
+  AI_BRAIN_JSON_SCHEMA,
+  chooseAdaptiveThinkingLevel,
+  normalizeAiBrainPlan,
+} from './aiBrain';
 
 test('normalizeAiBrainPlan parses multi-action indirect Hinglish commands cleanly', () => {
   const plan = normalizeAiBrainPlan({
@@ -63,8 +67,50 @@ test('normalizeAiBrainPlan clamps numeric parameters and handles malformed input
   assert.equal(plan.needsFollowUpMic, true);
 });
 
+test('normalizeAiBrainPlan preserves up to 5 chained actions, emotion, voiceStyleHint, and autoMemories', () => {
+  const plan = normalizeAiBrainPlan({
+    mode: 'multi_action',
+    spokenReply: 'Bilkul Boss, sab set kar diya!',
+    detectedEmotion: 'stressed',
+    voiceStyleHint: 'Speak warmly, calmly, and reassuringly in Indian Hinglish.',
+    heardTranscript: 'Mera mood off hai, calm music chalao aur brightness kam karo',
+    autoMemories: [
+      { key: 'favorite_drink', fact: 'User loves adrak wali chai in evenings', category: 'preference' },
+      { key: 'work_shift', fact: 'Office starts at 9:30 AM', category: 'work' },
+      { key: 'extra_ignored', fact: 'Should be capped at 2', category: 'other' },
+    ],
+    actions: [
+      { type: 'brightness', percent: 30 },
+      { type: 'dnd', enabled: true },
+      { type: 'play_music', mood: 'relax' },
+      { type: 'set_alarm', hour24: 7, minute: 0, label: 'Wake up' },
+      { type: 'torch', enabled: false },
+      { type: 'volume', mode: 'down' }, // 6th action should be capped at 5
+    ],
+  });
+
+  assert.equal(plan.actions.length, 5);
+  assert.equal(plan.detectedEmotion, 'stressed');
+  assert.ok(plan.voiceStyleHint?.includes('warmly'));
+  assert.equal(plan.heardTranscript, 'Mera mood off hai, calm music chalao aur brightness kam karo');
+  assert.equal(plan.autoMemories?.length, 2);
+  assert.equal(plan.autoMemories?.[0].category, 'preference');
+});
+
+test('chooseAdaptiveThinkingLevel picks fast/medium/high/xhigh smartly based on depthMode and query', () => {
+  assert.equal(chooseAdaptiveThinkingLevel('torch on', 'fast'), 'low');
+  assert.equal(chooseAdaptiveThinkingLevel('kya haal hai', 'deep'), 'high');
+  assert.equal(chooseAdaptiveThinkingLevel('hello', 'max'), 'xhigh');
+  assert.equal(chooseAdaptiveThinkingLevel('torch on', 'auto'), 'low');
+  assert.equal(
+    chooseAdaptiveThinkingLevel('Mujhe 30 din ka full business plan aur step by step strategy compare karke samjhao', 'auto'),
+    'high'
+  );
+});
+
 test('AI_BRAIN_JSON_SCHEMA uses lowercase JSON Schema types required by Interactions API', () => {
   assert.equal(AI_BRAIN_JSON_SCHEMA.type, 'object');
   assert.equal(AI_BRAIN_JSON_SCHEMA.properties.actions.type, 'array');
   assert.equal(AI_BRAIN_JSON_SCHEMA.properties.needsLiveSearch.type, 'boolean');
+  assert.equal(AI_BRAIN_JSON_SCHEMA.properties.autoMemories.type, 'array');
 });

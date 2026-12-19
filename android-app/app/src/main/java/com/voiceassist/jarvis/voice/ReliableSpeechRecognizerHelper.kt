@@ -152,21 +152,53 @@ object ReliableSpeechRecognizerHelper {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, safeLocale)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 7)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                putStringArrayListExtra(
+                    RecognizerIntent.EXTRA_BIASING_STRINGS,
+                    arrayListOf(
+                        "Hey Jarvis", "Jarvis", "Friday", "Yes Boss",
+                        "WhatsApp", "YouTube", "Torch", "Alarm", "Reminder",
+                        "Translate", "Camera Vision", "Kharcha", "Habit", "DND", "Live Call"
+                    )
+                )
+            }
             if (preferOffline || !isNetworkAvailable(context)) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
             if (forCommand) {
-                // Generous windows so Android/MIUI NEVER cuts off before user speaks!
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 5500L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2600L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+                // Generous windows so Android/MIUI NEVER cuts off mid-thought!
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 6500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2800L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2300L)
             } else {
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3500L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3800L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
             }
         }
+    }
+
+    /**
+     * Picks the clearest transcript across N-best recognition candidates (helps Indian Hinglish & noisy speech).
+     */
+    fun pickBestCandidate(candidates: List<String>, fallbackPartial: String): String {
+        val clean = candidates.map { it.trim() }.filter { it.isNotBlank() }
+        if (clean.isEmpty()) return fallbackPartial.trim()
+        if (clean.size == 1) return clean.first()
+        val keywords = listOf(
+            "jarvis", "friday", "whatsapp", "call", "alarm", "reminder", "torch",
+            "youtube", "song", "gaana", "translate", "camera", "kharcha", "rupaye",
+            "yaad", "message", "mail", "email", "dnd", "brightness", "volume"
+        )
+        return clean.maxByOrNull { candidate ->
+            val lower = candidate.lowercase(Locale.ROOT)
+            var score = 0
+            if (candidate == clean.first()) score += 12
+            if (keywords.any { lower.contains(it) }) score += 10
+            score += (candidate.split(Regex("\\s+")).size.coerceAtMost(12))
+            score
+        } ?: clean.first()
     }
 
     /**
@@ -321,8 +353,7 @@ object ReliableSpeechRecognizerHelper {
                     val candidates = results
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         .orEmpty()
-                    val best = candidates.firstOrNull { it.isNotBlank() }?.trim()
-                        ?: lastPartial.trim()
+                    val best = pickBestCandidate(candidates, lastPartial)
                     destroyCurrent()
                     if (best.isNotBlank()) {
                         finished = true

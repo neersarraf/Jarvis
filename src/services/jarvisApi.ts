@@ -222,13 +222,16 @@ export async function synthesizeRealisticSpeech(params: {
   gender: 'male' | 'female';
   presetId: string;
   locale: string;
+  voiceStyleHint?: string;
+  expressiveMode?: boolean;
   signal?: AbortSignal;
 }): Promise<SynthesizedSpeechResult> {
   const cleanText = params.text.trim();
-  const cacheKey = `${params.presetId}|${params.locale}|${cleanText.toLowerCase()}`;
+  const styleKey = (params.voiceStyleHint ?? '').trim().toLowerCase().slice(0, 60);
+  const expKey = params.expressiveMode ? 'exp' : 'std';
+  const cacheKey = `${params.presetId}|${params.locale}|${expKey}|${styleKey}|${cleanText.toLowerCase()}`;
   const cached = ttsBlobUrlCache.get(cacheKey);
   if (cached) {
-    // Refresh LRU order
     ttsBlobUrlCache.delete(cacheKey);
     ttsBlobUrlCache.set(cacheKey, cached);
     return { ...cached, fromCache: true };
@@ -243,6 +246,8 @@ export async function synthesizeRealisticSpeech(params: {
       gender: params.gender,
       presetId: params.presetId,
       locale: params.locale,
+      voiceStyleHint: params.voiceStyleHint,
+      expressiveMode: params.expressiveMode,
     }),
   });
 
@@ -330,6 +335,8 @@ export async function understandWithJarvisAi(params: {
   greetingMode: string;
   gender: 'male' | 'female';
   locale: string;
+  depthMode?: 'auto' | 'fast' | 'deep' | 'max';
+  persona?: 'companion' | 'executive' | 'tutor' | 'coder' | 'wellness';
   recentTurns: { utterance: string; reply: string }[];
   deviceSnapshot: Record<string, unknown>;
 }): Promise<AiBrainPlan> {
@@ -343,7 +350,9 @@ export async function understandWithJarvisAi(params: {
       greetingMode: params.greetingMode,
       gender: params.gender,
       locale: params.locale,
-      recentTurns: params.recentTurns.slice(-8),
+      depthMode: params.depthMode ?? 'auto',
+      persona: params.persona ?? 'companion',
+      recentTurns: params.recentTurns.slice(-16),
       deviceSnapshot: params.deviceSnapshot,
     }),
   });
@@ -356,6 +365,65 @@ export async function understandWithJarvisAi(params: {
 
   if (!response.ok || !payload.ok || !payload.plan) {
     throw new Error(payload.error || `AI Brain request failed (${response.status}).`);
+  }
+
+  return normalizeAiBrainPlan(payload.plan);
+}
+
+export async function transcribeAudioWithJarvis(params: {
+  audioBase64: string;
+  mimeType: string;
+  locale: string;
+  contextHint?: string;
+}): Promise<string> {
+  const response = await fetch('/api/assistant/transcribe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const payload = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    transcript?: string;
+    error?: string;
+  };
+  if (!response.ok || !payload.ok || !payload.transcript) {
+    throw new Error(payload.error || `Audio transcription failed (${response.status}).`);
+  }
+  return payload.transcript.trim();
+}
+
+export async function understandAudioWithJarvisAi(params: {
+  audioBase64: string;
+  mimeType: string;
+  assistantName: string;
+  greetingPrefix: string;
+  greetingMode: string;
+  gender: 'male' | 'female';
+  locale: string;
+  depthMode?: 'auto' | 'fast' | 'deep' | 'max';
+  persona?: 'companion' | 'executive' | 'tutor' | 'coder' | 'wellness';
+  recentTurns: { utterance: string; reply: string }[];
+  deviceSnapshot: Record<string, unknown>;
+}): Promise<AiBrainPlan> {
+  const response = await fetch('/api/assistant/understand-audio', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ...params,
+      depthMode: params.depthMode ?? 'auto',
+      persona: params.persona ?? 'companion',
+      recentTurns: params.recentTurns.slice(-16),
+    }),
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    plan?: unknown;
+    error?: string;
+  };
+
+  if (!response.ok || !payload.ok || !payload.plan) {
+    throw new Error(payload.error || `Audio AI Brain request failed (${response.status}).`);
   }
 
   return normalizeAiBrainPlan(payload.plan);
@@ -431,5 +499,48 @@ export async function translateWithJarvis(params: {
     targetLocaleTag: payload.targetLocaleTag || 'en-US',
   };
 }
+
+export interface FileAnalysisResponse {
+  documentType: string;
+  spokenSummary: string;
+  keyPoints: string[];
+  actionItems: string[];
+  statusBadge: string;
+}
+
+export async function analyzeFileWithJarvis(params: {
+  fileBase64: string;
+  mimeType: string;
+  fileName: string;
+  prompt?: string;
+  assistantName: string;
+  locale: string;
+}): Promise<FileAnalysisResponse> {
+  const response = await fetch('/api/assistant/analyze-file', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const payload = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    documentType?: string;
+    spokenSummary?: string;
+    keyPoints?: string[];
+    actionItems?: string[];
+    statusBadge?: string;
+    error?: string;
+  };
+  if (!response.ok || !payload.ok || !payload.spokenSummary) {
+    throw new Error(payload.error || `Document analysis failed (${response.status}).`);
+  }
+  return {
+    documentType: payload.documentType || 'Document',
+    spokenSummary: payload.spokenSummary.trim(),
+    keyPoints: Array.isArray(payload.keyPoints) ? payload.keyPoints : [],
+    actionItems: Array.isArray(payload.actionItems) ? payload.actionItems : [],
+    statusBadge: payload.statusBadge || 'AI · Document Reader',
+  };
+}
+
 
 

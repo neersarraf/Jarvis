@@ -71,7 +71,7 @@ class JarvisCommandEngine(
     private val profileManager: VoiceProfileManager,
     private val customTriggerStore: CustomTriggerStore = CustomTriggerStore(context),
     private val hardwareController: DeviceHardwareController = DeviceHardwareController(context),
-    private val productivityStore: PersonalProductivityStore = PersonalProductivityStore(context),
+    val productivityStore: PersonalProductivityStore = PersonalProductivityStore(context),
     val vault: PersonalAssistantVault = PersonalAssistantVault(context)
 ) {
 
@@ -181,6 +181,20 @@ class JarvisCommandEngine(
      * multi-step actions, live grounded answers, and natural conversational replies).
      */
     fun executeAiPlan(plan: AiBrainResponse, resolvedYoutubeUrl: String? = null): JarvisActionOutput {
+        // Auto-learn personal facts casually shared by the user in natural conversation
+        if (plan.autoMemories.isNotEmpty()) {
+            val existing = personalVault.listMemories()
+            for (autoMem in plan.autoMemories) {
+                val alreadySaved = existing.any {
+                    it.key.equals(autoMem.key, ignoreCase = true) ||
+                        it.fact.equals(autoMem.fact, ignoreCase = true)
+                }
+                if (!alreadySaved) {
+                    personalVault.saveMemory(autoMem.key, autoMem.fact, autoMem.category)
+                }
+            }
+        }
+
         if (plan.actions.isEmpty()) {
             val reply = plan.spokenReply.trim()
             if (reply.isNotBlank()) lastSpokenResponse = reply

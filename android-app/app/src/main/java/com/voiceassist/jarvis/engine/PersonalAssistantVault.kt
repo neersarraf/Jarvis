@@ -115,6 +115,14 @@ class PersonalAssistantVault(private val context: Context) {
         return removed
     }
 
+    fun deleteMemoryById(id: String): Boolean {
+        val current = listMemories()
+        val remaining = current.filterNot { it.id == id }
+        if (remaining.size == current.size) return false
+        saveMemories(remaining)
+        return true
+    }
+
     fun memoriesSnapshotArray(): JSONArray {
         val arr = JSONArray()
         for (m in listMemories().take(25)) {
@@ -175,6 +183,14 @@ class PersonalAssistantVault(private val context: Context) {
         current.add(0, entry)
         saveExpenses(current.take(200))
         return entry
+    }
+
+    fun deleteExpenseById(id: String): Boolean {
+        val current = listExpenses()
+        val remaining = current.filterNot { it.id == id }
+        if (remaining.size == current.size) return false
+        saveExpenses(remaining)
+        return true
     }
 
     fun summarizeExpenses(mode: String = "month"): String {
@@ -266,6 +282,14 @@ class PersonalAssistantVault(private val context: Context) {
         return updated
     }
 
+    fun deleteHabitById(id: String): Boolean {
+        val current = listHabits()
+        val remaining = current.filterNot { it.id == id }
+        if (remaining.size == current.size) return false
+        saveHabits(remaining)
+        return true
+    }
+
     fun habitStatusSummary(): String {
         val all = listHabits()
         if (all.isEmpty()) return "Abhi koi daily habit add nahi hai. Boliye: 'Gym habit add karo'."
@@ -326,6 +350,14 @@ class PersonalAssistantVault(private val context: Context) {
             if (it.id == id) it.copy(triggered = true) else it
         }
         saveScheduledReminders(updated)
+    }
+
+    fun deleteReminderById(id: String): Boolean {
+        val current = listScheduledReminders()
+        val remaining = current.filterNot { it.id == id }
+        if (remaining.size == current.size) return false
+        saveScheduledReminders(remaining)
+        return true
     }
 
     private fun registerSystemAlarm(item: VaultScheduledReminder) {

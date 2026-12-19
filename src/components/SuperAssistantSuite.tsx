@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Cloud,
   CloudOff,
+  FileText,
   Flame,
   Languages,
   LogOut,
@@ -34,7 +35,11 @@ import {
   type PendingMessageDraft,
   type ScheduledReminder,
 } from '../engine/personalVault';
-import { analyzeImageWithJarvisVision, translateWithJarvis } from '../services/jarvisApi';
+import {
+  analyzeFileWithJarvis,
+  analyzeImageWithJarvisVision,
+  translateWithJarvis,
+} from '../services/jarvisApi';
 
 type SuiteTab = 'vision' | 'translator' | 'memory' | 'tracker' | 'reminders';
 
@@ -129,13 +134,17 @@ export function SuperAssistantSuite({
 }: SuperAssistantSuiteProps) {
   const [activeTab, setActiveTab] = useState<SuiteTab>(initialTab);
 
-  // Camera Vision State
+  // Camera Vision & PDF/Document Reader State
   const [visionPrompt, setVisionPrompt] = useState(
-    initialVisionPrompt || 'Is photo mein kya hai? Clearly samjhao.'
+    initialVisionPrompt || 'Is file ya photo me kya hai? Key points aur action items simple Hinglish me samjhao.'
   );
   const [visionPreviewUrl, setVisionPreviewUrl] = useState<string | null>(null);
   const [visionImageBase64, setVisionImageBase64] = useState<string | null>(null);
   const [visionMimeType, setVisionMimeType] = useState<string>('image/jpeg');
+  const [visionFileName, setVisionFileName] = useState<string>('');
+  const [visionDocType, setVisionDocType] = useState<string>('');
+  const [visionKeyPoints, setVisionKeyPoints] = useState<string[]>([]);
+  const [visionActionItems, setVisionActionItems] = useState<string[]>([]);
   const [visionAnswer, setVisionAnswer] = useState<string>('');
   const [visionLoading, setVisionLoading] = useState(false);
   const [visionError, setVisionError] = useState<string | null>(null);
@@ -238,12 +247,20 @@ export function SuperAssistantSuite({
     setVisionPreviewUrl(dataUrl);
     setVisionImageBase64(base64);
     setVisionMimeType('image/jpeg');
+    setVisionFileName('camera-capture.jpg');
+    setVisionDocType('');
+    setVisionKeyPoints([]);
+    setVisionActionItems([]);
     stopWebcam();
   };
 
   const handleUploadVisionFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > 11 * 1024 * 1024) {
+      setVisionError('File 11MB se chhoti honi chahiye.');
+      return;
+    }
     setVisionError(null);
     const reader = new FileReader();
     reader.onload = () => {
@@ -251,32 +268,60 @@ export function SuperAssistantSuite({
       const commaIdx = result.indexOf(',');
       if (commaIdx === -1) return;
       const base64 = result.slice(commaIdx + 1);
-      setVisionPreviewUrl(result);
+      const mime = file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'text/plain');
+      setVisionPreviewUrl(mime.startsWith('image/') ? result : null);
       setVisionImageBase64(base64);
-      setVisionMimeType(file.type || 'image/jpeg');
+      setVisionMimeType(mime);
+      setVisionFileName(file.name);
+      setVisionDocType('');
+      setVisionKeyPoints([]);
+      setVisionActionItems([]);
     };
     reader.readAsDataURL(file);
   };
 
   const handleAnalyzeVision = async () => {
     if (!visionImageBase64) {
-      setVisionError('Pehle camera se photo click karein ya image upload karein.');
+      setVisionError('Pehle camera se photo click karein ya PDF / Photo / Document upload karein.');
       return;
     }
     setVisionLoading(true);
     setVisionError(null);
     try {
-      const res = await analyzeImageWithJarvisVision({
-        imageBase64: visionImageBase64,
-        mimeType: visionMimeType,
-        prompt: visionPrompt,
-        assistantName,
-        locale: speechLocale,
-      });
-      setVisionAnswer(res.answer);
-      onSpeakText(res.answer);
+      const isDocumentOrNonImage =
+        !visionMimeType.startsWith('image/') ||
+        /pdf|bill|resume|report|summary|key point|action|contract|invoice/i.test(visionPrompt);
+
+      if (isDocumentOrNonImage) {
+        const res = await analyzeFileWithJarvis({
+          fileBase64: visionImageBase64,
+          mimeType: visionMimeType,
+          fileName: visionFileName || 'uploaded-file',
+          prompt: visionPrompt,
+          assistantName,
+          locale: speechLocale,
+        });
+        setVisionDocType(res.documentType);
+        setVisionAnswer(res.spokenSummary);
+        setVisionKeyPoints(res.keyPoints);
+        setVisionActionItems(res.actionItems);
+        onSpeakText(res.spokenSummary);
+      } else {
+        const res = await analyzeImageWithJarvisVision({
+          imageBase64: visionImageBase64,
+          mimeType: visionMimeType,
+          prompt: visionPrompt,
+          assistantName,
+          locale: speechLocale,
+        });
+        setVisionDocType('Camera Vision');
+        setVisionAnswer(res.answer);
+        setVisionKeyPoints([]);
+        setVisionActionItems([]);
+        onSpeakText(res.answer);
+      }
     } catch (err) {
-      setVisionError(err instanceof Error ? err.message : 'Vision analysis failed.');
+      setVisionError(err instanceof Error ? err.message : 'File/Vision analysis failed.');
     } finally {
       setVisionLoading(false);
     }
@@ -312,7 +357,7 @@ export function SuperAssistantSuite({
   });
 
   const tabs: { id: SuiteTab; label: string; icon: typeof Camera; count?: number }[] = [
-    { id: 'vision', label: 'Camera Vision', icon: Camera },
+    { id: 'vision', label: 'Vision & PDF Reader', icon: Camera },
     { id: 'translator', label: 'Live Translator', icon: Languages },
     { id: 'memory', label: 'Memory Vault', icon: Brain, count: memories.length },
     { id: 'tracker', label: 'Expenses & Habits', icon: Wallet, count: expenses.length + habits.length },
@@ -456,16 +501,16 @@ export function SuperAssistantSuite({
         })}
       </div>
 
-      {/* TAB 1: CAMERA VISION */}
+      {/* TAB 1: CAMERA VISION & PDF / DOCUMENT AI READER */}
       {activeTab === 'vision' && (
         <section className="grid gap-6 lg:grid-cols-2">
           <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
             <div>
               <h3 className="font-display text-base font-semibold text-slate-950">
-                Camera Vision (&ldquo;Dekh Kar Batao&rdquo;)
+                Vision &amp; PDF / Document Reader (&ldquo;Dekh &amp; Padh Kar Batao&rdquo;)
               </h3>
               <p className="mt-1 text-xs text-slate-600">
-                Kisi bhi bill, dawai, book page, object, ya screenshot ki photo click/upload karein aur Jarvis se puchhein.
+                Koi bhi PDF report, bill, resume, book page, audio note, screenshot, ya photo upload/capture karein — Jarvis deep-read karke key points aur action items bol kar sunayega!
               </p>
             </div>
 
@@ -501,10 +546,10 @@ export function SuperAssistantSuite({
 
               <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">
                 <Upload className="h-3.5 w-3.5" />
-                Upload Photo
+                Upload PDF / Photo / Doc
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/*,application/pdf,audio/*,.txt,.csv,.md,.json"
                   onChange={handleUploadVisionFile}
                   className="hidden"
                 />
@@ -533,6 +578,18 @@ export function SuperAssistantSuite({
               </div>
             )}
 
+            {!visionPreviewUrl && visionImageBase64 && !cameraActive && (
+              <div className="flex items-center gap-3 rounded-lg border border-emerald-200 bg-emerald-50/60 p-3.5">
+                <FileText className="h-6 w-6 text-emerald-700 shrink-0" />
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-semibold text-slate-900">
+                    {visionFileName || 'Attached File Ready'}
+                  </p>
+                  <p className="text-[11px] text-slate-600">{visionMimeType}</p>
+                </div>
+              </div>
+            )}
+
             <div className="space-y-2">
               <label className="block text-xs font-medium text-slate-700">
                 Jarvis se kya puchhna hai?
@@ -541,7 +598,7 @@ export function SuperAssistantSuite({
                 type="text"
                 value={visionPrompt}
                 onChange={(e) => setVisionPrompt(e.target.value)}
-                placeholder="e.g., Is bill ka total kitna hai? / Yeh dawai kis kaam aati hai?"
+                placeholder="e.g., Is PDF ka summary aur due amount batao / Is resume ko improve karo"
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-700 focus:outline-none"
               />
             </div>
@@ -555,16 +612,23 @@ export function SuperAssistantSuite({
               className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-800 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-900 disabled:opacity-50"
             >
               <Sparkles className="h-4 w-4" />
-              {visionLoading ? 'AI Vision Dekh Raha Hai...' : 'Analyze with AI Vision'}
+              {visionLoading ? 'AI Deep-Read Kar Raha Hai...' : 'Analyze with Jarvis AI'}
             </button>
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white p-5 flex flex-col justify-between space-y-4">
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <h4 className="font-display text-sm font-semibold text-slate-900">
-                  Jarvis Vision Result
-                </h4>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h4 className="font-display text-sm font-semibold text-slate-900">
+                    Jarvis AI Analysis
+                  </h4>
+                  {visionDocType && (
+                    <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                      {visionDocType}
+                    </span>
+                  )}
+                </div>
                 {visionAnswer && (
                   <button
                     type="button"
@@ -576,22 +640,48 @@ export function SuperAssistantSuite({
                   </button>
                 )}
               </div>
+
               {visionAnswer ? (
-                <p className="rounded-lg border border-emerald-200 bg-emerald-50/50 p-4 text-sm leading-relaxed text-slate-800">
-                  {visionAnswer}
-                </p>
+                <div className="space-y-3">
+                  <p className="rounded-lg border border-emerald-200 bg-emerald-50/50 p-4 text-sm leading-relaxed text-slate-800">
+                    {visionAnswer}
+                  </p>
+
+                  {visionKeyPoints.length > 0 && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1.5">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                        Key Takeaways
+                      </p>
+                      <ul className="space-y-1 text-xs text-slate-700">
+                        {visionKeyPoints.map((pt, i) => (
+                          <li key={i}>• {pt}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {visionActionItems.length > 0 && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50/60 p-3 space-y-1.5">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-amber-800">
+                        Action Items / Next Steps
+                      </p>
+                      <ul className="space-y-1 text-xs text-amber-950">
+                        {visionActionItems.map((act, i) => (
+                          <li key={i}>→ {act}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
               ) : (
                 <div className="rounded-lg border border-dashed border-slate-200 p-8 text-center text-xs text-slate-500">
-                  Photo capture ya upload karke &ldquo;Analyze with AI Vision&rdquo; dabayein — Jarvis photo dekh kar Hinglish/Hindi me samjhayega aur bol kar sunayega.
+                  Koi bhi PDF, Bill, Resume, Book Page, ya Photo upload/capture karke &ldquo;Analyze with Jarvis AI&rdquo; dabayein — Jarvis poora padh kar summary, key points aur action items bol kar sunayega.
                 </div>
               )}
             </div>
 
             <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600">
-              Voice Tip: Simulator ya Android phone par seedha bolein —{' '}
-              <span className="font-medium text-slate-900">
-                &ldquo;Hey Jarvis, camera se dekh kar batao mere samne kya hai&rdquo;
-              </span>
+              Supports: <span className="font-medium text-slate-900">PDF, Photos, Screenshots, Audio Notes, TXT &amp; CSV</span> (up to 11 MB).
             </div>
           </div>
         </section>
