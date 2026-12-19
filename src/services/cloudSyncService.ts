@@ -464,3 +464,275 @@ export async function pushLocalVaultToCloud(
     ...vault.reminders.slice(0, 25).map((r) => saveScheduledReminderToCloud(uid, r)),
   ]);
 }
+
+export interface SyncedAgentRun {
+  id: string;
+  goal: string;
+  status: 'completed' | 'awaiting_confirmation' | 'cancelled' | 'failed';
+  stepCount: number;
+  summary: string;
+  spokenReply: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SyncedResearchReport {
+  id: string;
+  topic: string;
+  status: 'completed' | 'failed';
+  executiveSummary: string;
+  reportMarkdown: string;
+  citationCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SyncedDeviceCommand {
+  id: string;
+  commandText: string;
+  actionType: string;
+  target: string;
+  status: 'pending' | 'executed' | 'cancelled' | 'failed';
+  source: 'web' | 'live_call' | 'agent';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function subscribeAgentWorkspaceSync(
+  uid: string,
+  callbacks: {
+    onAgentRuns: (runs: SyncedAgentRun[]) => void;
+    onResearchReports: (reports: SyncedResearchReport[]) => void;
+    onDeviceCommands: (commands: SyncedDeviceCommand[]) => void;
+  }
+): () => void {
+  const unsubRuns = onSnapshot(
+    query(collection(db, 'users', uid, 'agentRuns'), where('ownerId', '==', uid), limit(25)),
+    (snap) => {
+      const list: SyncedAgentRun[] = snap.docs
+        .map((d): SyncedAgentRun => {
+          const data = d.data();
+          const rawStatus = String(data.status ?? 'completed');
+          const status: SyncedAgentRun['status'] =
+            rawStatus === 'awaiting_confirmation' ||
+            rawStatus === 'cancelled' ||
+            rawStatus === 'failed'
+              ? rawStatus
+              : 'completed';
+          return {
+            id: d.id,
+            goal: String(data.goal ?? '').slice(0, 500),
+            status,
+            stepCount: Math.max(0, Math.min(20, Math.round(Number(data.stepCount ?? 0)))),
+            summary: String(data.summary ?? '').slice(0, 1200),
+            spokenReply: String(data.spokenReply ?? '').slice(0, 600),
+            createdAt: timestampToIso(data.createdAt),
+            updatedAt: timestampToIso(data.updatedAt),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      callbacks.onAgentRuns(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, `users/${uid}/agentRuns`);
+      } catch {
+        // Logged via handleFirestoreError
+      }
+    }
+  );
+
+  const unsubReports = onSnapshot(
+    query(collection(db, 'users', uid, 'researchReports'), where('ownerId', '==', uid), limit(20)),
+    (snap) => {
+      const list: SyncedResearchReport[] = snap.docs
+        .map((d): SyncedResearchReport => {
+          const data = d.data();
+          const status: SyncedResearchReport['status'] =
+            data.status === 'failed' ? 'failed' : 'completed';
+          return {
+            id: d.id,
+            topic: String(data.topic ?? '').slice(0, 500),
+            status,
+            executiveSummary: String(data.executiveSummary ?? '').slice(0, 1200),
+            reportMarkdown: String(data.reportMarkdown ?? '').slice(0, 30000),
+            citationCount: Math.max(0, Math.min(50, Math.round(Number(data.citationCount ?? 0)))),
+            createdAt: timestampToIso(data.createdAt),
+            updatedAt: timestampToIso(data.updatedAt),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      callbacks.onResearchReports(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, `users/${uid}/researchReports`);
+      } catch {
+        // Logged via handleFirestoreError
+      }
+    }
+  );
+
+  const unsubCommands = onSnapshot(
+    query(collection(db, 'users', uid, 'deviceCommands'), where('ownerId', '==', uid), limit(20)),
+    (snap) => {
+      const list: SyncedDeviceCommand[] = snap.docs
+        .map((d): SyncedDeviceCommand => {
+          const data = d.data();
+          const rawStatus = String(data.status ?? 'pending');
+          const status: SyncedDeviceCommand['status'] =
+            rawStatus === 'executed' || rawStatus === 'cancelled' || rawStatus === 'failed'
+              ? rawStatus
+              : 'pending';
+          const rawSource = String(data.source ?? 'web');
+          const source: SyncedDeviceCommand['source'] =
+            rawSource === 'live_call' || rawSource === 'agent' ? rawSource : 'web';
+          return {
+            id: d.id,
+            commandText: String(data.commandText ?? '').slice(0, 240),
+            actionType: String(data.actionType ?? 'general').slice(0, 48),
+            target: String(data.target ?? '').slice(0, 120),
+            status,
+            source,
+            createdAt: timestampToIso(data.createdAt),
+            updatedAt: timestampToIso(data.updatedAt),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      callbacks.onDeviceCommands(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, `users/${uid}/deviceCommands`);
+      } catch {
+        // Logged via handleFirestoreError
+      }
+    }
+  );
+
+  return () => {
+    unsubRuns();
+    unsubReports();
+    unsubCommands();
+  };
+}
+
+export async function saveAgentRunToCloud(
+  uid: string,
+  run: {
+    id: string;
+    goal: string;
+    status: 'completed' | 'awaiting_confirmation' | 'cancelled' | 'failed';
+    stepCount: number;
+    summary: string;
+    spokenReply?: string;
+  }
+): Promise<void> {
+  const docId = sanitizeDocId(run.id, 'agt');
+  const path = `users/${uid}/agentRuns/${docId}`;
+  const ref = doc(db, 'users', uid, 'agentRuns', docId);
+  try {
+    const existing = await getDoc(ref);
+    const goal = run.goal.trim().slice(0, 500) || 'Agent mission';
+    const summary = run.summary.trim().slice(0, 1200) || 'Completed.';
+    const spokenReply = (run.spokenReply ?? '').trim().slice(0, 600);
+    const stepCount = Math.max(0, Math.min(20, Math.round(run.stepCount)));
+
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        status: run.status,
+        summary,
+        spokenReply,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        goal,
+        status: run.status,
+        stepCount,
+        summary,
+        spokenReply,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveResearchReportToCloud(
+  uid: string,
+  report: {
+    id: string;
+    topic: string;
+    status: 'completed' | 'failed';
+    executiveSummary: string;
+    reportMarkdown: string;
+    citationCount: number;
+  }
+): Promise<void> {
+  const docId = sanitizeDocId(report.id, 'res');
+  const path = `users/${uid}/researchReports/${docId}`;
+  try {
+    await setDoc(doc(db, 'users', uid, 'researchReports', docId), {
+      ownerId: uid,
+      topic: report.topic.trim().slice(0, 500) || 'Research Report',
+      status: report.status,
+      executiveSummary: report.executiveSummary.trim().slice(0, 1200) || 'Report ready.',
+      reportMarkdown: report.reportMarkdown.trim().slice(0, 30000) || 'No content.',
+      citationCount: Math.max(0, Math.min(50, Math.round(report.citationCount))),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function queueAndroidDeviceCommand(
+  uid: string,
+  cmd: {
+    commandText: string;
+    actionType: string;
+    target?: string;
+    source: 'web' | 'live_call' | 'agent';
+  }
+): Promise<string> {
+  const docId = sanitizeDocId(`cmd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, 'cmd');
+  const path = `users/${uid}/deviceCommands/${docId}`;
+  try {
+    await setDoc(doc(db, 'users', uid, 'deviceCommands', docId), {
+      ownerId: uid,
+      commandText: cmd.commandText.trim().slice(0, 240) || 'Voice command',
+      actionType: cmd.actionType.trim().slice(0, 48) || 'general',
+      target: (cmd.target ?? '').trim().slice(0, 120),
+      status: 'pending',
+      source: cmd.source,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return docId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateDeviceCommandStatus(
+  uid: string,
+  commandId: string,
+  status: 'executed' | 'cancelled' | 'failed'
+): Promise<void> {
+  const docId = sanitizeDocId(commandId, 'cmd');
+  const path = `users/${uid}/deviceCommands/${docId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'deviceCommands', docId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+

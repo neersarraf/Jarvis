@@ -33,6 +33,29 @@ data class CloudFileAnalysisResponse(
     val actionItems: List<String>
 )
 
+data class CloudAgentMissionResponse(
+    val runId: String,
+    val status: String,
+    val summary: String,
+    val pendingActionType: String = "",
+    val pendingActionPreview: String = "",
+    val safeAndroidCommands: List<String> = emptyList(),
+    val safeReminders: List<Pair<String, Int>> = emptyList(),
+    val safeMemories: List<Pair<String, String>> = emptyList()
+)
+
+data class CloudBriefingResponse(
+    val spokenBriefing: String,
+    val headline: String,
+    val highlights: List<String>
+)
+
+data class CloudResearchStartResponse(
+    val jobId: String,
+    val status: String,
+    val message: String
+)
+
 data class AiPlannedAction(
     val type: String,
     val target: String = "",
@@ -577,6 +600,171 @@ class JarvisCloudBridge(private val context: Context) {
             conn.disconnect()
             val url = JSONObject(body).optString("watchUrl").trim()
             if (url.startsWith("https://www.youtube.com/watch?v=")) url else null
+        }.getOrNull()
+    }
+
+    suspend fun runAutonomousMission(
+        baseUrl: String,
+        goal: String,
+        assistantName: String,
+        locale: String = "en-IN",
+        memories: List<String> = emptyList()
+    ): CloudAgentMissionResponse? = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (cleanBase.isBlank() || !cleanBase.startsWith("https://") || goal.isBlank()) {
+            return@withContext null
+        }
+        runCatching {
+            val conn = (URL("$cleanBase/api/agent/run").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 5000
+                readTimeout = 35000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val payload = JSONObject().apply {
+                put("goal", goal.take(900))
+                put("assistantName", assistantName)
+                put("locale", locale)
+                if (memories.isNotEmpty()) {
+                    put("memories", JSONArray(memories.take(15)))
+                }
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@withContext null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            val json = JSONObject(body)
+            val runObj = json.optJSONObject("run") ?: json
+            val pendingObj = runObj.optJSONObject("pendingConfirmation")
+            val sideEffects = runObj.optJSONArray("safeSideEffects")
+            val androidCmds = mutableListOf<String>()
+            val reminders = mutableListOf<Pair<String, Int>>()
+            val savedMems = mutableListOf<Pair<String, String>>()
+            if (sideEffects != null) {
+                for (i in 0 until sideEffects.length()) {
+                    val eff = sideEffects.optJSONObject(i) ?: continue
+                    val kind = eff.optString("type").trim()
+                    val data = eff.optJSONObject("payload") ?: JSONObject()
+                    when (kind) {
+                        "android_command" -> {
+                            val cmd = data.optString("command").trim()
+                            if (cmd.isNotBlank()) androidCmds.add(cmd)
+                        }
+                        "schedule_reminder" -> {
+                            val title = data.optString("title").trim()
+                            val mins = data.optInt("delayMinutes", 10).coerceIn(1, 1440)
+                            if (title.isNotBlank()) reminders.add(title to mins)
+                        }
+                        "save_memory" -> {
+                            val key = data.optString("key").trim()
+                            val fact = data.optString("fact").trim()
+                            if (fact.isNotBlank()) savedMems.add(key to fact)
+                        }
+                    }
+                }
+            }
+            CloudAgentMissionResponse(
+                runId = runObj.optString("id"),
+                status = runObj.optString("status", "completed"),
+                summary = runObj.optString("summary", runObj.optString("spokenSummary")).trim(),
+                pendingActionType = pendingObj?.optString("actionType").orEmpty(),
+                pendingActionPreview = pendingObj?.optString("preview").orEmpty(),
+                safeAndroidCommands = androidCmds,
+                safeReminders = reminders,
+                safeMemories = savedMems
+            )
+        }.getOrNull()
+    }
+
+    suspend fun startDeepResearch(
+        baseUrl: String,
+        topic: String,
+        locale: String = "en-IN"
+    ): CloudResearchStartResponse? = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (cleanBase.isBlank() || !cleanBase.startsWith("https://") || topic.isBlank()) {
+            return@withContext null
+        }
+        runCatching {
+            val conn = (URL("$cleanBase/api/research/run").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 5000
+                readTimeout = 20000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val payload = JSONObject().apply {
+                put("topic", topic.take(600))
+                put("locale", locale)
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@withContext null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            val json = JSONObject(body)
+            CloudResearchStartResponse(
+                jobId = json.optString("jobId"),
+                status = json.optString("status", "running"),
+                message = json.optString("message", "Deep research started in background.")
+            )
+        }.getOrNull()
+    }
+
+    suspend fun fetchDailyBriefing(
+        baseUrl: String,
+        assistantName: String,
+        city: String = "",
+        locale: String = "en-IN",
+        reminders: List<String> = emptyList(),
+        habits: List<String> = emptyList()
+    ): CloudBriefingResponse? = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (cleanBase.isBlank() || !cleanBase.startsWith("https://")) {
+            return@withContext null
+        }
+        runCatching {
+            val conn = (URL("$cleanBase/api/briefing/generate").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 5000
+                readTimeout = 28000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val payload = JSONObject().apply {
+                put("assistantName", assistantName)
+                put("locale", locale)
+                if (city.isNotBlank()) put("city", city)
+                if (reminders.isNotEmpty()) put("reminders", JSONArray(reminders.take(10)))
+                if (habits.isNotEmpty()) put("habits", JSONArray(habits.take(10)))
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@withContext null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            val json = JSONObject(body)
+            val highlightsArr = json.optJSONArray("highlights")
+            val highlights = mutableListOf<String>()
+            if (highlightsArr != null) {
+                for (i in 0 until highlightsArr.length()) {
+                    val h = highlightsArr.optString(i).trim()
+                    if (h.isNotBlank()) highlights.add(h)
+                }
+            }
+            CloudBriefingResponse(
+                spokenBriefing = json.optString("spokenBriefing").trim(),
+                headline = json.optString("headline", "Daily Briefing").trim(),
+                highlights = highlights
+            )
         }.getOrNull()
     }
 

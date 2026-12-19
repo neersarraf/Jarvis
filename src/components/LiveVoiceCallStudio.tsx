@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Brain,
   Camera,
   CameraOff,
+  CheckCircle2,
   ExternalLink,
-  Eye,
   Globe,
   Languages,
+  Mail,
   Mic,
   MicOff,
   Monitor,
@@ -14,9 +14,9 @@ import {
   PhoneCall,
   PhoneOff,
   Send,
-  Sparkles,
+  SlidersHorizontal,
   Volume2,
-  Waves,
+  X,
 } from 'lucide-react';
 import type { AiPersonaMode } from '../engine/aiBrain';
 import type { MemoryFact } from '../engine/personalVault';
@@ -41,6 +41,13 @@ interface LiveSearchCitation {
   sources: Array<{ title: string; url: string }>;
 }
 
+interface LiveActivityEntry {
+  id: string;
+  label: string;
+  detail: string;
+  time: string;
+}
+
 type LiveSessionMode = 'assistant' | 'interpreter';
 
 export interface LiveVoiceCallStudioProps {
@@ -52,41 +59,65 @@ export interface LiveVoiceCallStudioProps {
   persona: AiPersonaMode;
   onChangePersona: (next: AiPersonaMode) => void;
   memories: MemoryFact[];
+  workspaceAccessToken: string | null;
+  onConnectWorkspace: () => Promise<void>;
   onLiveToolCall: (event: LiveToolCallEvent) => void;
 }
 
-const PERSONA_OPTIONS: { id: AiPersonaMode; label: string; hint: string }[] = [
-  { id: 'companion', label: 'Human Companion', hint: 'Warm, natural friend + smart Jarvis' },
-  { id: 'executive', label: 'Executive Pro', hint: 'Sharp, fast chief-of-staff style' },
-  { id: 'tutor', label: 'Study & Interview Coach', hint: 'Step-by-step teacher & mock interviewer' },
-  { id: 'coder', label: 'Tech & Coding Partner', hint: 'Architecture, debugging & logic help' },
-  { id: 'wellness', label: 'Calm Wellness Buddy', hint: 'Empathetic, grounding & supportive' },
+const PERSONA_OPTIONS: { id: AiPersonaMode; label: string }[] = [
+  { id: 'companion', label: 'Natural Companion' },
+  { id: 'executive', label: 'Executive Chief of Staff' },
+  { id: 'tutor', label: 'Study & Interview Coach' },
+  { id: 'coder', label: 'Engineering Partner' },
+  { id: 'wellness', label: 'Calm Wellness Buddy' },
 ];
 
 const INTERPRETER_LANGUAGES: Array<{ code: string; label: string }> = [
   { code: 'en', label: 'English' },
-  { code: 'hi', label: 'Hindi (हिन्दी)' },
-  { code: 'bn', label: 'Bengali (বাংলা)' },
-  { code: 'mr', label: 'Marathi (मराठी)' },
-  { code: 'ta', label: 'Tamil (தமிழ்)' },
-  { code: 'te', label: 'Telugu (తెలుగు)' },
-  { code: 'gu', label: 'Gujarati (ગુજરાતી)' },
-  { code: 'pa', label: 'Punjabi (ਪੰਜਾਬੀ)' },
-  { code: 'ur', label: 'Urdu (اردو)' },
-  { code: 'ar', label: 'Arabic (العربية)' },
-  { code: 'es', label: 'Spanish (Español)' },
-  { code: 'fr', label: 'French (Français)' },
-  { code: 'de', label: 'German (Deutsch)' },
-  { code: 'ja', label: 'Japanese (日本語)' },
-  { code: 'ko', label: 'Korean (한국어)' },
-  { code: 'zh', label: 'Chinese (中文)' },
-  { code: 'ru', label: 'Russian (Русский)' },
+  { code: 'hi', label: 'Hindi' },
+  { code: 'bn', label: 'Bengali' },
+  { code: 'mr', label: 'Marathi' },
+  { code: 'ta', label: 'Tamil' },
+  { code: 'te', label: 'Telugu' },
+  { code: 'gu', label: 'Gujarati' },
+  { code: 'pa', label: 'Punjabi' },
+  { code: 'ur', label: 'Urdu' },
+  { code: 'ar', label: 'Arabic' },
+  { code: 'es', label: 'Spanish' },
+  { code: 'fr', label: 'French' },
+  { code: 'de', label: 'German' },
+  { code: 'ja', label: 'Japanese' },
+  { code: 'ko', label: 'Korean' },
+  { code: 'zh', label: 'Chinese' },
 ];
 
-function float32ToPcm16Base64(float32: Float32Array): string {
-  const int16 = new Int16Array(float32.length);
-  for (let i = 0; i < float32.length; i++) {
-    const s = Math.max(-1, Math.min(1, float32[i]));
+function downsampleFloat32(
+  input: Float32Array,
+  inputRate: number,
+  targetRate: number
+): Float32Array {
+  if (inputRate <= 0 || targetRate <= 0 || inputRate === targetRate) {
+    return input;
+  }
+  const ratio = inputRate / targetRate;
+  const newLength = Math.max(1, Math.round(input.length / ratio));
+  const result = new Float32Array(newLength);
+  for (let i = 0; i < newLength; i++) {
+    const srcPos = i * ratio;
+    const idx = Math.floor(srcPos);
+    const frac = srcPos - idx;
+    const s0 = input[Math.min(idx, input.length - 1)] ?? 0;
+    const s1 = input[Math.min(idx + 1, input.length - 1)] ?? s0;
+    result[i] = s0 + (s1 - s0) * frac;
+  }
+  return result;
+}
+
+function float32ToPcm16Base64(float32: Float32Array, inputSampleRate = 16000): string {
+  const resampled = downsampleFloat32(float32, inputSampleRate, 16000);
+  const int16 = new Int16Array(resampled.length);
+  for (let i = 0; i < resampled.length; i++) {
+    const s = Math.max(-1, Math.min(1, resampled[i]));
     int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
   }
   const bytes = new Uint8Array(int16.buffer);
@@ -123,13 +154,16 @@ export function LiveVoiceCallStudio({
   persona,
   onChangePersona,
   memories,
+  workspaceAccessToken,
+  onConnectWorkspace,
   onLiveToolCall,
 }: LiveVoiceCallStudioProps) {
   const [sessionMode, setSessionMode] = useState<LiveSessionMode>('assistant');
   const [callState, setCallState] = useState<'idle' | 'connecting' | 'live' | 'error'>('idle');
-  const [statusNote, setStatusNote] = useState('Ready for full-duplex real-time human voice talk');
+  const [statusNote, setStatusNote] = useState('Tap the ring to start a natural two-way voice call');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
   const [videoSource, setVideoSource] = useState<'off' | 'camera' | 'screen'>('off');
   const [proactiveMode, setProactiveMode] = useState(false);
   const [voiceName, setVoiceName] = useState(
@@ -144,6 +178,7 @@ export function LiveVoiceCallStudio({
   const [liveOutputDraft, setLiveOutputDraft] = useState('');
   const [typedPing, setTypedPing] = useState('');
   const [transcripts, setTranscripts] = useState<LiveTranscriptLine[]>([]);
+  const [liveActivities, setLiveActivities] = useState<LiveActivityEntry[]>([]);
   const [liveSearchCitations, setLiveSearchCitations] = useState<LiveSearchCitation[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -169,13 +204,37 @@ export function LiveVoiceCallStudio({
     isMutedRef.current = isMuted;
   }, [isMuted]);
 
+  // Push fresh OAuth Workspace token mid-call if user connects while live
+  useEffect(() => {
+    if (
+      callState === 'live' &&
+      sessionMode === 'assistant' &&
+      wsRef.current?.readyState === WebSocket.OPEN
+    ) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'workspace_token',
+          workspaceToken: workspaceAccessToken,
+        })
+      );
+    }
+  }, [workspaceAccessToken, callState, sessionMode]);
+
   const appendLine = useCallback((speaker: LiveTranscriptLine['speaker'], text: string) => {
     const clean = text.trim();
     if (!clean) return;
     const time = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
     setTranscripts((prev) => [
-      ...prev.slice(-36),
+      ...prev.slice(-30),
       { id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, speaker, text: clean, time },
+    ]);
+  }, []);
+
+  const appendActivity = useCallback((label: string, detail: string) => {
+    const time = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+    setLiveActivities((prev) => [
+      { id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, label, detail, time },
+      ...prev.slice(0, 5),
     ]);
   }, []);
 
@@ -296,7 +355,7 @@ export function LiveVoiceCallStudio({
 
     setMicLevel(0);
     setCallState('idle');
-    setStatusNote('Call ended — tap Start anytime');
+    setStatusNote('Tap the ring to start a natural two-way voice call');
   }, [appendLine, stopAllPlayback, stopVisualStream]);
 
   useEffect(() => {
@@ -311,15 +370,14 @@ export function LiveVoiceCallStudio({
     setCallState('connecting');
     setStatusNote(
       sessionMode === 'interpreter'
-        ? 'Connecting Real-Time Speech Interpreter (70+ Languages)...'
-        : 'Connecting to Gemini 4 Live Neural Voice...'
+        ? 'Connecting live speech interpreter...'
+        : `Connecting to ${assistantName}...`
     );
 
     try {
       const micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
-          sampleRate: 16000,
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
@@ -328,9 +386,26 @@ export function LiveVoiceCallStudio({
       });
       micStreamRef.current = micStream;
 
-      const inputCtx = new AudioContext({ sampleRate: 16000 });
+      let inputCtx: AudioContext;
+      try {
+        inputCtx = new AudioContext({ sampleRate: 16000 });
+      } catch {
+        inputCtx = new AudioContext();
+      }
+      if (inputCtx.state === 'suspended') {
+        await inputCtx.resume();
+      }
       inputAudioCtxRef.current = inputCtx;
-      const outputCtx = new AudioContext({ sampleRate: 24000 });
+
+      let outputCtx: AudioContext;
+      try {
+        outputCtx = new AudioContext({ sampleRate: 24000 });
+      } catch {
+        outputCtx = new AudioContext();
+      }
+      if (outputCtx.state === 'suspended') {
+        await outputCtx.resume();
+      }
       outputAudioCtxRef.current = outputCtx;
       nextStartTimeRef.current = 0;
 
@@ -369,6 +444,7 @@ export function LiveVoiceCallStudio({
             thinkingLevel: liveThinking,
             proactiveMode,
             memoriesSummary,
+            workspaceToken: workspaceAccessToken,
           })
         );
       };
@@ -384,25 +460,22 @@ export function LiveVoiceCallStudio({
         const type = String(msg.type || '');
         if (type === 'ready') {
           setCallState('live');
-          if (sessionMode === 'interpreter') {
-            const langName =
-              INTERPRETER_LANGUAGES.find((l) => l.code === interpreterTargetLang)?.label ||
-              interpreterTargetLang.toUpperCase();
-            setStatusNote(`Live Interpreter Active → ${langName} (${String(msg.voiceName || 'Voice Mirror')})`);
-            appendLine('system', `Live Speech Interpreter connected → Translating your voice live into ${langName}.`);
-          } else {
-            setStatusNote(
-              `Live Full-Duplex Connected (${String(msg.voiceName || voiceName)}) — Boliye, main sun raha hoon!`
-            );
-            appendLine(
-              'system',
-              `Live Call connected with ${assistantName} (${String(msg.voiceName || voiceName)}). Live Google Search + Phone Tools + Camera/Screen ready!`
-            );
+          setStatusNote(
+            sessionMode === 'interpreter'
+              ? 'Interpreter active — speak naturally'
+              : 'Boliye, main sun raha hoon...'
+          );
+
+          if (inputCtx.state === 'suspended') {
+            void inputCtx.resume();
           }
 
           const srcNode = inputCtx.createMediaStreamSource(micStream);
           const procNode = inputCtx.createScriptProcessor(4096, 1, 1);
           processorRef.current = procNode;
+          const actualInputRate = inputCtx.sampleRate || 16000;
+          let silentChunks = 0;
+          let warnedSilentMic = false;
 
           procNode.onaudioprocess = (audioEvent) => {
             if (isMutedRef.current || ws.readyState !== WebSocket.OPEN) {
@@ -415,9 +488,23 @@ export function LiveVoiceCallStudio({
               sumSq += channelData[i] * channelData[i];
             }
             const rms = Math.sqrt(sumSq / channelData.length);
-            setMicLevel(Math.min(1, rms * 6.5));
+            setMicLevel(Math.min(1, rms * 8.0));
 
-            const b64 = float32ToPcm16Base64(channelData);
+            if (rms < 0.00025) {
+              silentChunks++;
+              if (silentChunks === 45 && !warnedSilentMic) {
+                warnedSilentMic = true;
+                setStatusNote('Microphone input is very quiet — check mic permission or input device.');
+              }
+            } else {
+              silentChunks = 0;
+              if (warnedSilentMic) {
+                warnedSilentMic = false;
+                setStatusNote('Boliye, main sun raha hoon...');
+              }
+            }
+
+            const b64 = float32ToPcm16Base64(channelData, actualInputRate);
             ws.send(JSON.stringify({ type: 'audio', data: b64 }));
           };
 
@@ -431,11 +518,11 @@ export function LiveVoiceCallStudio({
         } else if (type === 'interrupted') {
           stopAllPlayback();
           if (outputBufferRef.current.trim()) {
-            appendLine('assistant', `${outputBufferRef.current.trim()} (interrupted)`);
+            appendLine('assistant', outputBufferRef.current.trim());
             outputBufferRef.current = '';
             setLiveOutputDraft('');
           }
-          setStatusNote('Barge-in detected — listening to you!');
+          setStatusNote('Listening...');
         } else if (type === 'input_transcript' && typeof msg.text === 'string') {
           inputBufferRef.current += msg.text;
           setLiveInputDraft(inputBufferRef.current);
@@ -460,7 +547,7 @@ export function LiveVoiceCallStudio({
           }
           setStatusNote(
             sessionMode === 'interpreter'
-              ? 'Speak any language — instant voice translation active'
+              ? 'Speak anytime — live translation active'
               : 'Listening — speak naturally or interrupt anytime'
           );
         } else if (type === 'live_search_result') {
@@ -469,8 +556,21 @@ export function LiveVoiceCallStudio({
           const sources = Array.isArray(msg.sources)
             ? (msg.sources as Array<{ title: string; url: string }>)
             : [];
-          setLiveSearchCitations((prev) => [{ query, answer, sources }, ...prev].slice(0, 4));
-          appendLine('system', `Google Search Live: "${query}" (${sources.length} sources)`);
+          setLiveSearchCitations((prev) => [{ query, answer, sources }, ...prev].slice(0, 3));
+          appendActivity('Web Search', `Verified "${query}" (${sources.length} sources)`);
+        } else if (type === 'workspace_tool_result') {
+          const toolName = String(msg.name || '');
+          const payload = (msg.data && typeof msg.data === 'object'
+            ? msg.data
+            : {}) as Record<string, unknown>;
+          const count = Number(payload.count ?? 0);
+          const label =
+            toolName === 'check_gmail_live'
+              ? 'Checked Gmail'
+              : toolName === 'check_calendar_live'
+                ? 'Checked Calendar'
+                : 'Searched Drive';
+          appendActivity(label, `Loaded ${count} live item(s)`);
         } else if (type === 'tool_call') {
           const toolName = String(msg.name || '');
           const args = (msg.args && typeof msg.args === 'object' ? msg.args : {}) as Record<
@@ -478,9 +578,18 @@ export function LiveVoiceCallStudio({
             unknown
           >;
           if (toolName === 'search_web_live') {
-            setStatusNote(`Searching Google live: "${String(args.query || '')}"...`);
+            setStatusNote(`Searching Google for "${String(args.query || '')}"...`);
+          } else if (
+            toolName === 'check_gmail_live' ||
+            toolName === 'check_calendar_live' ||
+            toolName === 'search_drive_live'
+          ) {
+            setStatusNote('Reading live Google Workspace...');
           } else {
-            appendLine('system', `Live Action triggered: ${toolName}`);
+            appendActivity(
+              toolName.replace(/_/g, ' '),
+              String(args.goal || args.topic || args.command || args.subject || args.title || 'Triggered')
+            );
             onLiveToolCallRef.current({
               id: String(msg.id || Date.now()),
               name: toolName,
@@ -498,7 +607,7 @@ export function LiveVoiceCallStudio({
       };
 
       ws.onerror = () => {
-        setErrorMessage('Live WebSocket connection failed. Check network or server status.');
+        setErrorMessage('Live voice connection failed. Please retry.');
         setCallState('error');
       };
 
@@ -521,12 +630,8 @@ export function LiveVoiceCallStudio({
       stopVisualStream();
       return;
     }
-    if (sessionMode === 'interpreter') {
-      setErrorMessage('Camera & Screen Share work in Live AI Call mode.');
-      return;
-    }
     if (callState !== 'live' || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-      setErrorMessage('Pehle Start Live Call dabayein, phir Camera ya Screen Share ON karein.');
+      setErrorMessage('Start Live Call first before enabling Camera or Screen share.');
       return;
     }
 
@@ -548,12 +653,9 @@ export function LiveVoiceCallStudio({
       visualStreamRef.current = stream;
       setVideoSource(mode);
 
-      // Auto-stop if user clicks Chrome's native "Stop sharing" button
       const primaryTrack = stream.getVideoTracks()[0];
       if (primaryTrack) {
-        primaryTrack.onended = () => {
-          stopVisualStream();
-        };
+        primaryTrack.onended = () => stopVisualStream();
       }
 
       window.setTimeout(() => {
@@ -583,9 +685,7 @@ export function LiveVoiceCallStudio({
       }, 1000);
     } catch {
       setErrorMessage(
-        mode === 'screen'
-          ? 'Screen share cancel ya deny ho gaya.'
-          : 'Camera permission deny hui — browser settings me camera allow karein.'
+        mode === 'screen' ? 'Screen share was cancelled.' : 'Camera permission was denied.'
       );
     }
   };
@@ -604,7 +704,6 @@ export function LiveVoiceCallStudio({
           assistantName,
         })
       );
-      appendLine('system', `Switched live persona to ${nextPersona}`);
     }
   };
 
@@ -615,8 +714,9 @@ export function LiveVoiceCallStudio({
       sessionMode !== 'assistant' ||
       callState !== 'live' ||
       wsRef.current?.readyState !== WebSocket.OPEN
-    )
+    ) {
       return;
+    }
     wsRef.current.send(JSON.stringify({ type: 'text', text: clean }));
     appendLine('user', clean);
     setTypedPing('');
@@ -632,100 +732,248 @@ export function LiveVoiceCallStudio({
     []
   );
 
+  const isLive = callState === 'live';
+  const isConnecting = callState === 'connecting';
+  const ringScaleClass =
+    isLive && aiSpeaking
+      ? 'scale-105 border-emerald-500 bg-emerald-950 text-emerald-100 shadow-lg shadow-emerald-900/15'
+      : isLive && micLevel > 0.08
+        ? 'scale-105 border-teal-500 bg-slate-900 text-white shadow-lg shadow-teal-900/15'
+        : isLive
+          ? 'border-emerald-700 bg-slate-950 text-white'
+          : 'border-slate-300 bg-white text-slate-900 hover:border-emerald-700';
+
   return (
-    <div className="space-y-5">
-      {/* Mode Switcher: Live AI Call vs Live Speech Interpreter */}
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          disabled={callState === 'live' || callState === 'connecting'}
-          onClick={() => setSessionMode('assistant')}
-          className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition disabled:opacity-60 ${
-            sessionMode === 'assistant'
-              ? 'bg-emerald-800 text-white shadow-sm'
-              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          <Waves className="h-4 w-4" />
-          Live AI Voice &amp; Screen Call
-        </button>
-        <button
-          type="button"
-          disabled={callState === 'live' || callState === 'connecting'}
-          onClick={() => setSessionMode('interpreter')}
-          className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition disabled:opacity-60 ${
-            sessionMode === 'interpreter'
-              ? 'bg-indigo-700 text-white shadow-sm'
-              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          <Languages className="h-4 w-4" />
-          Real-Time Speech Interpreter (70+ Langs)
-        </button>
-      </div>
-
-      {/* Hero Full-Duplex Call Control Card */}
-      <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
-        <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
-          <div className="space-y-2 max-w-2xl">
-            <div
-              className={`inline-flex items-center gap-2 rounded-md px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide ${
-                sessionMode === 'interpreter'
-                  ? 'bg-indigo-50 text-indigo-800'
-                  : 'bg-emerald-50 text-emerald-800'
-              }`}
-            >
-              {sessionMode === 'interpreter' ? (
-                <>
-                  <Languages className="h-3.5 w-3.5" />
-                  Live Speech-to-Speech Interpreter · Gemini 4 Live Translate
-                </>
-              ) : (
-                <>
-                  <Waves className="h-3.5 w-3.5" />
-                  Real-Time Full-Duplex AI Call · Live Google Search + Camera + Screen
-                </>
-              )}
-            </div>
-            <h2 className="font-display text-xl font-bold text-slate-950">
-              {sessionMode === 'interpreter'
-                ? 'Live Voice Interpreter — Boliye Hindi, Suniye Kisi Bhi Bhasha Me'
-                : `${assistantName} Live Talk — Bilkul Insaan Ki Tarah Baat Karein`}
-            </h2>
-            <p className="text-sm text-slate-600">
-              {sessionMode === 'interpreter'
-                ? 'Aap apni bhasha me normally boliye — AI turant aapki hi awaaz (Voice Mirroring) ya HD voice me English, Spanish, Arabic, French, Japanese ya Indian languages me translate karke bol dega!'
-                : 'Lagatar baat karein, beech me tok dein, live Google Search se taaza news/weather/score puchhein, aur Camera ya Screen dikha kar turant samjhein.'}
-            </p>
+    <div className="mx-auto max-w-3xl space-y-6">
+      {/* Main Minimal Voice-First Stage */}
+      <section className="rounded-3xl border border-slate-200 bg-white px-5 py-8 sm:px-10 sm:py-12">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs text-slate-500">
+            <span className="font-medium text-slate-700">
+              {sessionMode === 'interpreter' ? 'Live Interpreter' : `${assistantName} Live`}
+            </span>
+            <span>·</span>
+            <span>{voiceName}</span>
           </div>
+          <div className="flex items-center gap-2">
+            {!workspaceAccessToken && (
+              <button
+                type="button"
+                onClick={() => void onConnectWorkspace()}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
+              >
+                <Mail className="h-3.5 w-3.5 text-emerald-700" />
+                <span className="hidden sm:inline">Connect Workspace</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowSettings((prev) => !prev)}
+              aria-label="Voice call preferences"
+              className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-xl border border-slate-200 text-slate-600 transition hover:bg-slate-50"
+            >
+              {showSettings ? (
+                <X className="h-4 w-4" />
+              ) : (
+                <SlidersHorizontal className="h-4 w-4" />
+              )}
+            </button>
+          </div>
+        </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            {callState !== 'live' && callState !== 'connecting' ? (
+        {/* Collapsible Voice Settings Drawer (keeps primary view ultra-clean) */}
+        {showSettings && (
+          <div className="mt-5 grid gap-3 rounded-2xl border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500">Mode</label>
+              <select
+                value={sessionMode}
+                disabled={isLive || isConnecting}
+                onChange={(e) => setSessionMode(e.target.value as LiveSessionMode)}
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 disabled:opacity-60"
+              >
+                <option value="assistant">AI Agent Live Call</option>
+                <option value="interpreter">Speech Interpreter</option>
+              </select>
+            </div>
+
+            {sessionMode === 'assistant' ? (
+              <>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-500">Voice</label>
+                  <select
+                    value={voiceName}
+                    disabled={isLive}
+                    onChange={(e) => setVoiceName(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 disabled:opacity-60"
+                  >
+                    {voiceChoices.map((v) => (
+                      <option key={v.voice} value={v.voice}>
+                        {v.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-500">Persona</label>
+                  <select
+                    value={persona}
+                    onChange={(e) => handleSwitchPersona(e.target.value as AiPersonaMode)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                  >
+                    {PERSONA_OPTIONS.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-500">Reasoning</label>
+                  <select
+                    value={liveThinking}
+                    disabled={isLive}
+                    onChange={(e) =>
+                      setLiveThinking(e.target.value as 'minimal' | 'low' | 'medium' | 'high')
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 disabled:opacity-60"
+                  >
+                    <option value="minimal">Instant</option>
+                    <option value="low">Balanced</option>
+                    <option value="medium">Deep</option>
+                    <option value="high">Maximum</option>
+                  </select>
+                </div>
+              </>
+            ) : (
+              <>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-500">
+                    Target Language
+                  </label>
+                  <select
+                    value={interpreterTargetLang}
+                    disabled={isLive}
+                    onChange={(e) => setInterpreterTargetLang(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 disabled:opacity-60"
+                  >
+                    {INTERPRETER_LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="flex items-end">
+                  <button
+                    type="button"
+                    disabled={isLive}
+                    onClick={() => setMirrorVoice((v) => !v)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 disabled:opacity-60"
+                  >
+                    {mirrorVoice ? 'Mirror My Voice: ON' : 'Preset Voice'}
+                  </button>
+                </div>
+              </>
+            )}
+
+            {sessionMode === 'assistant' && (
+              <div className="sm:col-span-2 lg:col-span-4 flex items-center justify-between border-t border-slate-200 pt-3">
+                <span className="text-xs text-slate-600">
+                  Proactive camera &amp; screen assistance (speaks only when helpful)
+                </span>
+                <button
+                  type="button"
+                  disabled={isLive}
+                  onClick={() => setProactiveMode((v) => !v)}
+                  className={`rounded-lg px-3 py-1 text-xs font-semibold transition disabled:opacity-60 ${
+                    proactiveMode
+                      ? 'bg-emerald-800 text-white'
+                      : 'border border-slate-300 bg-white text-slate-700'
+                  }`}
+                >
+                  {proactiveMode ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Focal Centerpiece: Reactive Acoustic Ring */}
+        <div className="mt-10 flex flex-col items-center text-center">
+          <button
+            type="button"
+            onClick={() => (isLive || isConnecting ? endCall() : void startCall())}
+            aria-label={isLive ? 'End Live Call' : 'Start Live Voice Call'}
+            className={`relative flex h-44 w-44 flex-col items-center justify-center rounded-full border-2 transition-all duration-200 sm:h-48 sm:w-48 ${ringScaleClass}`}
+          >
+            {isLive ? (
+              aiSpeaking ? (
+                <Volume2 className="h-10 w-10 text-emerald-400" />
+              ) : isMuted ? (
+                <MicOff className="h-10 w-10 text-amber-400" />
+              ) : (
+                <Mic className="h-10 w-10 text-emerald-400" />
+              )
+            ) : sessionMode === 'interpreter' ? (
+              <Languages className="h-10 w-10 text-emerald-800" />
+            ) : (
+              <PhoneCall className="h-10 w-10 text-emerald-800" />
+            )}
+            <span className="mt-3 font-display text-sm font-semibold">
+              {isConnecting ? 'Connecting...' : isLive ? (aiSpeaking ? `${assistantName} Speaking` : 'Listening') : 'Start Live Call'}
+            </span>
+
+            {/* Acoustic bars */}
+            <div className="mt-3 flex h-4 items-end gap-1" aria-hidden="true">
+              {[0.35, 0.7, 1, 0.75, 0.45].map((m, idx) => {
+                const energy = isLive ? (aiSpeaking ? 0.75 : Math.max(0.15, micLevel)) : 0.12;
+                const pct = Math.max(20, Math.min(100, Math.round(energy * m * 100)));
+                return (
+                  <span
+                    key={idx}
+                    className={`w-1 rounded-full transition-all duration-100 ${
+                      isLive ? 'bg-emerald-400' : 'bg-slate-300'
+                    }`}
+                    style={{ height: `${pct}%` }}
+                  />
+                );
+              })}
+            </div>
+          </button>
+
+          <p className="mt-6 max-w-md text-sm font-medium text-slate-700">{statusNote}</p>
+
+          {errorMessage && (
+            <p className="mt-3 max-w-md rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-800">
+              {errorMessage}
+            </p>
+          )}
+
+          {/* Thumb-Friendly Primary Control Bar */}
+          <div className="mt-7 flex flex-wrap items-center justify-center gap-2.5">
+            {!isLive && !isConnecting ? (
               <button
                 type="button"
                 onClick={() => void startCall()}
-                className={`inline-flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold text-white shadow-sm transition ${
-                  sessionMode === 'interpreter'
-                    ? 'bg-indigo-700 hover:bg-indigo-800'
-                    : 'bg-emerald-800 hover:bg-emerald-900'
-                }`}
+                className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl bg-emerald-800 px-7 py-3 text-sm font-semibold text-white transition hover:bg-emerald-900"
               >
                 <PhoneCall className="h-4 w-4" />
-                {sessionMode === 'interpreter' ? 'Start Live Interpreter' : 'Start Live Voice Call'}
+                Start Always-Ready Call
               </button>
             ) : (
               <>
                 <button
                   type="button"
                   onClick={() => setIsMuted((prev) => !prev)}
-                  className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-semibold transition ${
+                  className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl border px-4 py-2 text-xs font-semibold transition ${
                     isMuted
                       ? 'border-amber-300 bg-amber-50 text-amber-900'
                       : 'border-slate-200 bg-slate-50 text-slate-800 hover:bg-slate-100'
                   }`}
                 >
                   {isMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                  {isMuted ? 'Muted' : 'Mic Live'}
+                  {isMuted ? 'Unmute' : 'Mute'}
                 </button>
 
                 {sessionMode === 'assistant' && (
@@ -733,7 +981,7 @@ export function LiveVoiceCallStudio({
                     <button
                       type="button"
                       onClick={() => void startVisualCapture('camera')}
-                      className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-semibold transition ${
+                      className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl border px-4 py-2 text-xs font-semibold transition ${
                         videoSource === 'camera'
                           ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
                           : 'border-slate-200 bg-slate-50 text-slate-800 hover:bg-slate-100'
@@ -744,15 +992,15 @@ export function LiveVoiceCallStudio({
                       ) : (
                         <CameraOff className="h-4 w-4" />
                       )}
-                      {videoSource === 'camera' ? 'Camera ON' : 'Camera'}
+                      Camera
                     </button>
 
                     <button
                       type="button"
                       onClick={() => void startVisualCapture('screen')}
-                      className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-semibold transition ${
+                      className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl border px-4 py-2 text-xs font-semibold transition ${
                         videoSource === 'screen'
-                          ? 'border-sky-300 bg-sky-50 text-sky-900'
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
                           : 'border-slate-200 bg-slate-50 text-slate-800 hover:bg-slate-100'
                       }`}
                     >
@@ -761,7 +1009,7 @@ export function LiveVoiceCallStudio({
                       ) : (
                         <MonitorOff className="h-4 w-4" />
                       )}
-                      {videoSource === 'screen' ? 'Screen Live' : 'Share Screen'}
+                      Screen
                     </button>
                   </>
                 )}
@@ -769,378 +1017,155 @@ export function LiveVoiceCallStudio({
                 <button
                   type="button"
                   onClick={endCall}
-                  className="inline-flex items-center gap-2 rounded-xl bg-rose-600 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-rose-700"
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-rose-600 px-5 py-2 text-xs font-semibold text-white transition hover:bg-rose-700"
                 >
                   <PhoneOff className="h-4 w-4" />
-                  End
+                  End Call
                 </button>
               </>
             )}
           </div>
         </div>
 
-        {/* Live Audio Waveform + Status Bar */}
-        <div className="mt-5 rounded-xl border border-slate-200 bg-slate-950 p-4 text-white">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex items-center gap-3">
-              <div
-                className={`flex h-10 w-10 items-center justify-center rounded-lg ${
-                  callState === 'live'
-                    ? aiSpeaking
-                      ? 'bg-emerald-500/20 text-emerald-300'
-                      : 'bg-sky-500/20 text-sky-300'
-                    : 'bg-slate-800 text-slate-400'
-                }`}
-              >
-                {aiSpeaking ? <Volume2 className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
-              </div>
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  {callState === 'live'
-                    ? aiSpeaking
-                      ? sessionMode === 'interpreter'
-                        ? 'Speaking Translated Audio'
-                        : `${assistantName} Speaking (Interrupt Anytime)`
-                      : isMuted
-                        ? 'Microphone Muted'
-                        : 'Listening in 16kHz Noise-Cancelled HD Audio'
-                    : callState === 'connecting'
-                      ? 'Connecting Neural Stream...'
-                      : 'Standby'}
-                </p>
-                <p className="text-sm font-medium text-slate-100">{statusNote}</p>
-              </div>
-            </div>
-
-            <div className="flex h-8 items-end gap-1" aria-hidden="true">
-              {[0.25, 0.45, 0.75, 1, 0.8, 0.55, 0.9, 0.65, 0.4, 0.7, 0.5, 0.3].map((mult, idx) => {
-                const energy = callState === 'live' ? (aiSpeaking ? 0.65 : micLevel) : 0.08;
-                const h = Math.max(15, Math.min(100, Math.round(energy * mult * 100)));
-                return (
-                  <span
-                    key={idx}
-                    style={{ height: `${h}%` }}
-                    className={`w-1.5 rounded-full transition-all duration-100 ${
-                      aiSpeaking
-                        ? 'bg-emerald-400'
-                        : callState === 'live'
-                          ? 'bg-sky-400'
-                          : 'bg-slate-700'
-                    }`}
-                  />
-                );
-              })}
-            </div>
+        {/* Live Camera / Screen Preview (shown only when active) */}
+        {videoSource !== 'off' && (
+          <div className="mt-6 overflow-hidden rounded-2xl border border-slate-200 bg-slate-950">
+            <video
+              ref={videoElRef}
+              autoPlay
+              playsInline
+              muted
+              className="mx-auto max-h-56 w-full object-contain"
+            />
           </div>
+        )}
 
-          {errorMessage && (
-            <p className="mt-3 rounded-lg bg-rose-500/15 px-3 py-2 text-xs text-rose-200">
-              {errorMessage}
-            </p>
-          )}
-        </div>
-
-        {/* Mode-Specific Controls */}
-        {sessionMode === 'interpreter' ? (
-          <div className="mt-4 grid gap-3 sm:grid-cols-2">
-            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-              <label className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                Translate Spoken Voice Into
-              </label>
-              <select
-                value={interpreterTargetLang}
-                disabled={callState === 'live'}
-                onChange={(e) => setInterpreterTargetLang(e.target.value)}
-                className="mt-1.5 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 disabled:opacity-60"
-              >
-                {INTERPRETER_LANGUAGES.map((l) => (
-                  <option key={l.code} value={l.code}>
-                    {l.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 flex items-center justify-between gap-3">
-              <div>
-                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                  Mirror My Own Voice
-                </p>
-                <p className="mt-0.5 text-xs text-slate-600">
-                  {mirrorVoice
-                    ? 'ON — Aapki awaaz jaisi tone me translate karega'
-                    : `OFF — Preset voice (${voiceName}) use karega`}
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={callState === 'live'}
-                onClick={() => setMirrorVoice((prev) => !prev)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition disabled:opacity-60 ${
-                  mirrorVoice
-                    ? 'bg-indigo-700 text-white'
-                    : 'border border-slate-300 bg-white text-slate-700'
-                }`}
-              >
-                {mirrorVoice ? 'Voice Mirror ON' : 'Preset Voice'}
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-              <label className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                Live Neural Voice
-              </label>
-              <select
-                value={voiceName}
-                disabled={callState === 'live'}
-                onChange={(e) => setVoiceName(e.target.value)}
-                className="mt-1.5 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 disabled:opacity-60"
-              >
-                {voiceChoices.map((v) => (
-                  <option key={v.voice} value={v.voice}>
-                    {v.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-              <label className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                Live Brain Thinking
-              </label>
-              <select
-                value={liveThinking}
-                disabled={callState === 'live'}
-                onChange={(e) =>
-                  setLiveThinking(e.target.value as 'minimal' | 'low' | 'medium' | 'high')
-                }
-                className="mt-1.5 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 disabled:opacity-60"
-              >
-                <option value="minimal">Ultra-Fast Human Talk (Instant)</option>
-                <option value="low">Smart Balanced (Low Thinking)</option>
-                <option value="medium">Deep Reasoning (Medium)</option>
-                <option value="high">Maximum Genius (High Thinking)</option>
-              </select>
-            </div>
-
-            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-              <label className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                AI Persona (Live Switchable)
-              </label>
-              <select
-                value={persona}
-                onChange={(e) => handleSwitchPersona(e.target.value as AiPersonaMode)}
-                className="mt-1.5 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900"
-              >
-                {PERSONA_OPTIONS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 flex items-center justify-between gap-2">
-              <div>
-                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 flex items-center gap-1">
-                  <Eye className="h-3.5 w-3.5 text-emerald-700" />
-                  Proactive Eye
-                </p>
-                <p className="mt-0.5 text-[11px] text-slate-600">
-                  Khud dekh kar help kare
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={callState === 'live'}
-                onClick={() => setProactiveMode((prev) => !prev)}
-                className={`rounded-md px-2.5 py-1.5 text-[11px] font-semibold transition disabled:opacity-60 ${
-                  proactiveMode
-                    ? 'bg-emerald-800 text-white'
-                    : 'border border-slate-300 bg-white text-slate-700'
-                }`}
-              >
-                {proactiveMode ? 'ON' : 'OFF'}
-              </button>
-            </div>
+        {/* Quiet Type-in-Call Bar (shown when live) */}
+        {isLive && sessionMode === 'assistant' && (
+          <div className="mt-7 flex gap-2 border-t border-slate-100 pt-5">
+            <input
+              type="text"
+              value={typedPing}
+              onChange={(e) => setTypedPing(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleSendLiveText();
+              }}
+              placeholder="Or type quietly into the live call..."
+              className="min-h-[42px] flex-1 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2 text-xs text-slate-900 focus:border-emerald-700 focus:bg-white focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={!typedPing.trim()}
+              onClick={handleSendLiveText}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              <Send className="h-3.5 w-3.5" />
+              Send
+            </button>
           </div>
         )}
       </section>
 
-      {/* Live Transcript + Live Visual Eye & Live Web Citations */}
-      <div className="grid gap-5 lg:grid-cols-5">
-        <div className="lg:col-span-3 rounded-xl border border-slate-200 bg-white p-5 flex flex-col justify-between space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="font-display text-sm font-semibold text-slate-950 flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-emerald-700" />
-              {sessionMode === 'interpreter' ? 'Live Interpretation Log' : 'Live Call Transcript'}
-            </h3>
-            <span className="text-[11px] text-slate-500">{transcripts.length} messages</span>
-          </div>
-
-          <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
-            {transcripts.length === 0 && !liveInputDraft && !liveOutputDraft ? (
-              <div className="rounded-lg border border-dashed border-slate-200 p-8 text-center text-xs text-slate-500">
-                {sessionMode === 'interpreter'
-                  ? '"Start Live Interpreter" dabayein aur Hindi/Hinglish/English boliye — turant target language me bol kar sunayega.'
-                  : '"Start Live Voice Call" dabayein aur seedha Hinglish ya English me baat shuru karein — live weather, IPL score, screen help, ya phone commands sab chalenge!'}
-              </div>
-            ) : (
-              <>
-                {transcripts.map((line) => (
-                  <div
-                    key={line.id}
-                    className={`rounded-lg px-3.5 py-2.5 text-xs leading-relaxed ${
-                      line.speaker === 'user'
-                        ? 'ml-8 bg-slate-900 text-white'
-                        : line.speaker === 'assistant'
-                          ? 'mr-8 border border-emerald-200 bg-emerald-50/70 text-slate-900'
-                          : 'bg-slate-100 text-slate-600 text-center'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2 text-[10px] opacity-70 mb-0.5">
-                      <span className="font-semibold uppercase">
-                        {line.speaker === 'user'
-                          ? 'You'
-                          : line.speaker === 'assistant'
-                            ? sessionMode === 'interpreter'
-                              ? 'Translated'
-                              : assistantName
-                            : 'System'}
-                      </span>
-                      <span>{line.time}</span>
-                    </div>
-                    <p>{line.text}</p>
-                  </div>
-                ))}
-
-                {liveInputDraft && (
-                  <div className="ml-8 rounded-lg bg-slate-800/80 px-3.5 py-2 text-xs text-slate-100 italic">
-                    You: {liveInputDraft}...
-                  </div>
-                )}
-
-                {liveOutputDraft && (
-                  <div className="mr-8 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-950">
-                    {sessionMode === 'interpreter' ? 'Translated' : assistantName}: {liveOutputDraft}
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-
-          {sessionMode === 'assistant' && (
-            <div className="flex gap-2 pt-2 border-t border-slate-100">
-              <input
-                type="text"
-                value={typedPing}
-                disabled={callState !== 'live'}
-                onChange={(e) => setTypedPing(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleSendLiveText();
-                }}
-                placeholder={
-                  callState === 'live'
-                    ? 'Type a quick note or question into the live call...'
-                    : 'Start Live Call to send voice or text...'
-                }
-                className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-emerald-700 focus:outline-none disabled:bg-slate-50"
-              />
-              <button
-                type="button"
-                disabled={callState !== 'live' || !typedPing.trim()}
-                onClick={handleSendLiveText}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-800 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-900 disabled:opacity-50"
-              >
-                <Send className="h-3.5 w-3.5" />
-                Send
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Right Column: Live Camera/Screen Preview + Mid-Call Google Search Sources */}
-        <div className="lg:col-span-2 space-y-4">
-          {sessionMode === 'assistant' && (
-            <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <h4 className="font-display text-sm font-semibold text-slate-900">
-                  Live Camera &amp; Screen Eye
-                </h4>
-                <span className="text-[11px] font-medium text-slate-500">
-                  {videoSource === 'camera'
-                    ? 'Camera 1 FPS'
-                    : videoSource === 'screen'
-                      ? 'Screen 1 FPS'
-                      : 'Off'}
+      {/* Proof-of-Work Activity Strip (appears ONLY when agent tools run mid-call) */}
+      {liveActivities.length > 0 && (
+        <section className="rounded-2xl border border-slate-200 bg-white px-5 py-4">
+          <p className="text-xs font-semibold text-slate-500">Live Agent Activity</p>
+          <div className="mt-2.5 divide-y divide-slate-100">
+            {liveActivities.map((act) => (
+              <div key={act.id} className="flex items-center justify-between gap-3 py-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
+                  <span className="font-medium capitalize text-slate-900">{act.label}</span>
+                  <span className="truncate text-slate-600">{act.detail}</span>
+                </div>
+                <span className="shrink-0 font-mono text-[11px] tabular-nums text-slate-400">
+                  {act.time}
                 </span>
               </div>
-              {videoSource !== 'off' ? (
-                <div className="overflow-hidden rounded-lg border border-slate-200 bg-slate-950">
-                  <video
-                    ref={videoElRef}
-                    autoPlay
-                    playsInline
-                    muted
-                    className="h-44 w-full object-contain"
-                  />
-                </div>
-              ) : (
-                <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-5 text-center text-xs text-slate-500">
-                  Call ke dauran &ldquo;Camera&rdquo; ya &ldquo;Share Screen&rdquo; dabayein — {assistantName} aapka screen, code, bill, ya notes live dekh kar samjha sakta hai!
-                </div>
-              )}
-            </div>
-          )}
-
-          {liveSearchCitations.length > 0 && (
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 space-y-2.5">
-              <h4 className="font-display text-sm font-semibold text-emerald-950 flex items-center gap-1.5">
-                <Globe className="h-4 w-4 text-emerald-700" />
-                Live Google Search Results
-              </h4>
-              {liveSearchCitations.map((item, idx) => (
-                <div key={idx} className="rounded-lg border border-emerald-200/80 bg-white p-2.5 text-xs space-y-1.5">
-                  <p className="font-semibold text-slate-900">{item.query}</p>
-                  <p className="text-slate-600">{item.answer}</p>
-                  {item.sources.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {item.sources.map((src) => (
-                        <a
-                          key={src.url}
-                          href={src.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-emerald-100 hover:text-emerald-900"
-                        >
-                          {src.title}
-                          <ExternalLink className="h-2.5 w-2.5" />
-                        </a>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5">
-            <h4 className="font-display text-sm font-semibold text-slate-900 flex items-center gap-1.5">
-              <Brain className="h-4 w-4 text-emerald-700" />
-              Live Superpowers Active
-            </h4>
-            <ul className="space-y-1.5 text-xs text-slate-600">
-              <li>• Live Google Search: Call ke beech taaza news, weather, cricket score ya rates puchhein.</li>
-              <li>• Instant Barge-In: Beech me boliye, {assistantName} turant ruk kar sunega.</li>
-              <li>• Live Screen + Camera: Code errors, PDFs, bills ya dawai live dikha kar samjhein.</li>
-              <li>• 70+ Language Voice Mirror: Real-time speech-to-speech translator built-in.</li>
-              <li>• Memory Aware: Aapki {memories.length} personal memories pehle se yaad hain.</li>
-            </ul>
+            ))}
           </div>
-        </div>
-      </div>
+        </section>
+      )}
+
+      {/* Live Web Search Citations (appears ONLY when mid-call search ran) */}
+      {liveSearchCitations.length > 0 && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-5">
+          <p className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+            <Globe className="h-3.5 w-3.5 text-emerald-700" />
+            Live Web Citations
+          </p>
+          <div className="mt-3 space-y-3">
+            {liveSearchCitations.map((item, idx) => (
+              <div key={idx} className="rounded-xl border border-slate-100 bg-slate-50/70 p-3.5">
+                <p className="text-xs font-semibold text-slate-900">{item.query}</p>
+                <p className="mt-1 text-xs leading-relaxed text-slate-700">{item.answer}</p>
+                {item.sources.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {item.sources.slice(0, 4).map((s) => (
+                      <a
+                        key={s.url}
+                        href={s.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-800 hover:underline"
+                      >
+                        {s.title}
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Clean Minimal Transcript Feed (appears once conversation begins) */}
+      {(transcripts.length > 0 || liveInputDraft || liveOutputDraft) && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-5">
+          <div className="flex items-center justify-between">
+            <h3 className="font-display text-sm font-semibold text-slate-950">
+              Live Transcript
+            </h3>
+            <span className="font-mono text-xs tabular-nums text-slate-400">
+              {transcripts.length} turns
+            </span>
+          </div>
+          <div className="mt-3 max-h-72 space-y-2.5 overflow-y-auto pr-1">
+            {transcripts.map((line) => (
+              <div
+                key={line.id}
+                className={`rounded-xl px-3.5 py-2.5 text-xs leading-relaxed ${
+                  line.speaker === 'user'
+                    ? 'ml-8 bg-slate-900 text-white'
+                    : line.speaker === 'assistant'
+                      ? 'mr-8 border border-slate-200 bg-slate-50 text-slate-900'
+                      : 'text-center text-slate-500'
+                }`}
+              >
+                <div className="mb-0.5 flex items-center justify-between gap-2 text-[10px] opacity-70">
+                  <span className="font-semibold">
+                    {line.speaker === 'user' ? 'You' : line.speaker === 'assistant' ? assistantName : 'System'}
+                  </span>
+                  <span className="font-mono tabular-nums">{line.time}</span>
+                </div>
+                <p>{line.text}</p>
+              </div>
+            ))}
+            {liveInputDraft && (
+              <div className="ml-8 rounded-xl bg-slate-800/80 px-3.5 py-2 text-xs italic text-slate-100">
+                {liveInputDraft}...
+              </div>
+            )}
+            {liveOutputDraft && (
+              <div className="mr-8 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2 text-xs text-slate-900">
+                {liveOutputDraft}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

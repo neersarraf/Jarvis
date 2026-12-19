@@ -4,11 +4,19 @@ import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
+const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export const workspaceGoogleProvider = new GoogleAuthProvider();
+workspaceGoogleProvider.addScope('https://www.googleapis.com/auth/gmail.readonly');
+workspaceGoogleProvider.addScope('https://www.googleapis.com/auth/gmail.send');
+workspaceGoogleProvider.addScope('https://www.googleapis.com/auth/calendar.events');
+workspaceGoogleProvider.addScope('https://www.googleapis.com/auth/drive.readonly');
+workspaceGoogleProvider.setCustomParameters({ prompt: 'consent select_account' });
 
 export enum OperationType {
   CREATE = 'create',

@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -18,14 +19,14 @@ import java.util.Locale
  * Battle-tested Android SpeechRecognizer manager shared by SetupActivity,
  * JarvisWakeForegroundService, and AssistantSession.
  *
- * Solves all real-device Android / MIUI / HyperOS / Samsung speech issues:
- *  1. Never binds back into Jarvis's own AssistantRecognitionService (prevents instant ERROR_CLIENT).
- *  2. Automatically cycles through available system recognizers (Google Speech Services,
- *     Google App, OEM recognizer, Android 12+ On-Device recognizer) if one returns an instant error.
- *  3. Sets generous speech timing windows (5.5s minimum length, 2.6s silence tolerance) so the mic
- *     never closes before the user starts speaking.
- *  4. Rescues valid partial transcripts when ERROR_NO_MATCH / ERROR_SPEECH_TIMEOUT fires after speech.
- *  5. Recognizes all Hindi, Devanagari ('हे जर्विस', 'हे जार्विस'), Hinglish, and English wake variants.
+ * Solves all real-device Android / MIUI / HyperOS / Samsung / Vivo / Oppo speech issues:
+ *  1. Prioritizes SystemDefault SpeechRecognizer whenever the device default isn't our own
+ *     AssistantRecognitionService (Android 12-15 OEM ROMs route mic permissions & gain best through it).
+ *  2. Automatically cycles through available system recognizers (SystemDefault, Google App,
+ *     Google Speech Services, OEM recognizer, On-Device ASR) if one stalls or returns an error.
+ *  3. Includes a 2.8s onReadyForSpeech watchdog so hung OEM binder connections fail over instantly.
+ *  4. Uses balanced speech timing windows (responsive 1.7s silence end — never hangs for 7+ seconds).
+ *  5. Rescues valid partial transcripts when ERROR_NO_MATCH / ERROR_SPEECH_TIMEOUT fires after speech.
  */
 object ReliableSpeechRecognizerHelper {
 
@@ -50,12 +51,29 @@ object ReliableSpeechRecognizerHelper {
     }
 
     /**
+     * Checks if Android's system default voice recognition service points to our own package
+     * (so we never create a self-loop).
+     */
+    private fun isSelfDefaultRecognizer(context: Context): Boolean {
+        val currentDefault = runCatching {
+            Settings.Secure.getString(context.contentResolver, "voice_recognition_service")
+        }.getOrNull().orEmpty()
+        return currentDefault.contains(context.packageName, ignoreCase = true)
+    }
+
+    /**
      * Ordered list of working speech recognition backends on this device,
      * explicitly excluding our own package so we never self-loop.
      */
     fun resolveProviders(context: Context): List<ProviderOption> {
         val result = mutableListOf<ProviderOption>()
         val seen = mutableSetOf<String>()
+
+        // Priority 0 (BEST on Android 11-15): System default SpeechRecognizer proxy,
+        // as long as the user hasn't set our own package as the system voice_recognition_service.
+        if (SpeechRecognizer.isRecognitionAvailable(context) && !isSelfDefaultRecognizer(context)) {
+            result.add(ProviderOption("SystemDefault"))
+        }
 
         val pm = context.packageManager
         val services = runCatching {
@@ -67,17 +85,7 @@ object ReliableSpeechRecognizerHelper {
             info != null && info.packageName != context.packageName && info.exported
         }
 
-        // Priority 1: Google Speech Recognition & Synthesis (most reliable on Android 12-15 / MIUI)
-        externalServices
-            .filter { it.serviceInfo.packageName.contains("google.android.tts") }
-            .forEach { info ->
-                val cn = ComponentName(info.serviceInfo.packageName, info.serviceInfo.name)
-                if (seen.add(cn.flattenToShortString())) {
-                    result.add(ProviderOption("GoogleTTS-ASR", component = cn))
-                }
-            }
-
-        // Priority 2: Google App classic RecognitionService (skip private/internal non-standard ones if possible)
+        // Priority 1: Google App classic RecognitionService (best Indian Hinglish / Hindi accuracy)
         externalServices
             .filter { it.serviceInfo.packageName.contains("googlequicksearchbox") }
             .sortedBy { if (it.serviceInfo.name.contains("GoogleRecognitionService", ignoreCase = true)) 0 else 1 }
@@ -88,7 +96,25 @@ object ReliableSpeechRecognizerHelper {
                 }
             }
 
-        // Priority 3: Android 12+ On-Device SpeechRecognizer (100% offline, super fast, zero network issues)
+        // Priority 2: Google Speech Recognition & Synthesis (com.google.android.tts)
+        externalServices
+            .filter { it.serviceInfo.packageName.contains("google.android.tts") }
+            .forEach { info ->
+                val cn = ComponentName(info.serviceInfo.packageName, info.serviceInfo.name)
+                if (seen.add(cn.flattenToShortString())) {
+                    result.add(ProviderOption("GoogleTTS-ASR", component = cn))
+                }
+            }
+
+        // Priority 3: Any other exported external OEM RecognitionService (Samsung, Xiaomi, etc.)
+        externalServices.forEach { info ->
+            val cn = ComponentName(info.serviceInfo.packageName, info.serviceInfo.name)
+            if (seen.add(cn.flattenToShortString())) {
+                result.add(ProviderOption(info.serviceInfo.packageName, component = cn))
+            }
+        }
+
+        // Priority 4: Android 12+ On-Device SpeechRecognizer (fallback when offline or cloud ASR fails)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val onDeviceOk = runCatching {
                 SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
@@ -98,15 +124,7 @@ object ReliableSpeechRecognizerHelper {
             }
         }
 
-        // Priority 4: Any other exported external OEM RecognitionService (Samsung, Xiaomi, etc.)
-        externalServices.forEach { info ->
-            val cn = ComponentName(info.serviceInfo.packageName, info.serviceInfo.name)
-            if (seen.add(cn.flattenToShortString())) {
-                result.add(ProviderOption(info.serviceInfo.packageName, component = cn))
-            }
-        }
-
-        // Priority 5: System default fallback ONLY if no external provider was found
+        // Priority 5: System default fallback if nothing else was found
         if (result.isEmpty() && SpeechRecognizer.isRecognitionAvailable(context)) {
             result.add(ProviderOption("SystemDefault"))
         }
@@ -163,18 +181,19 @@ object ReliableSpeechRecognizerHelper {
                     )
                 )
             }
-            if (preferOffline || !isNetworkAvailable(context)) {
+            // Only request offline recognition when genuinely offline (many phones lack offline hi-IN/en-IN packs)
+            if (preferOffline && !isNetworkAvailable(context)) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
             if (forCommand) {
-                // Generous windows so Android/MIUI NEVER cuts off mid-thought!
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 6500L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2800L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2300L)
+                // Responsive natural speech timing — waits for user to speak, stops cleanly 1.7s after finishing
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1700L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1350L)
             } else {
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3800L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1800L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
             }
         }
     }
@@ -242,7 +261,7 @@ object ReliableSpeechRecognizerHelper {
 
     /**
      * Stateful controller for one command-listening session with automatic provider failover,
-     * early-error silent retry, and partial-transcript rescue.
+     * binder-stall watchdog, early-error silent retry, and partial-transcript rescue.
      */
     class CommandSession(
         private val context: Context,
@@ -256,8 +275,10 @@ object ReliableSpeechRecognizerHelper {
         private var finished = false
         private var attempt = 0
         private var startedAtMs = 0L
+        private var readyFired = false
         private var heardSpeech = false
         private var lastPartial = ""
+        private var readyWatchdog: Runnable? = null
 
         fun start() {
             cancelled = false
@@ -273,11 +294,18 @@ object ReliableSpeechRecognizerHelper {
         fun cancel() {
             cancelled = true
             finished = true
+            clearWatchdog()
             mainHandler.removeCallbacksAndMessages(null)
             destroyCurrent()
         }
 
+        private fun clearWatchdog() {
+            readyWatchdog?.let { mainHandler.removeCallbacks(it) }
+            readyWatchdog = null
+        }
+
         private fun destroyCurrent() {
+            clearWatchdog()
             runCatching { currentRecognizer?.cancel() }
             runCatching { currentRecognizer?.destroy() }
             currentRecognizer = null
@@ -302,6 +330,7 @@ object ReliableSpeechRecognizerHelper {
 
             currentRecognizer = sr
             startedAtMs = System.currentTimeMillis()
+            readyFired = false
             heardSpeech = false
             lastPartial = ""
 
@@ -313,20 +342,38 @@ object ReliableSpeechRecognizerHelper {
                 preferOffline = preferOffline
             )
 
+            // Watchdog: if a provider hangs and never fires onReadyForSpeech within 2.8s, fail over!
+            val watchdog = Runnable {
+                if (!cancelled && !finished && !readyFired) {
+                    destroyCurrent()
+                    handleSoftRetry(SpeechRecognizer.ERROR_CLIENT)
+                }
+            }
+            readyWatchdog = watchdog
+            mainHandler.postDelayed(watchdog, 2800L)
+
             sr.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     if (cancelled || finished) return
+                    readyFired = true
+                    clearWatchdog()
                     startedAtMs = System.currentTimeMillis()
                     callback.onReady()
                 }
 
                 override fun onBeginningOfSpeech() {
+                    readyFired = true
+                    clearWatchdog()
                     heardSpeech = true
                 }
 
                 override fun onRmsChanged(rmsdB: Float) {
                     if (cancelled || finished) return
                     val level = ((rmsdB + 2f) / 12f).coerceIn(0.05f, 1f)
+                    if (rmsdB > 2.5f) {
+                        readyFired = true
+                        clearWatchdog()
+                    }
                     callback.onRmsChanged(level)
                 }
 
@@ -342,6 +389,8 @@ object ReliableSpeechRecognizerHelper {
                         ?.trim()
                         .orEmpty()
                     if (partial.isNotBlank()) {
+                        readyFired = true
+                        clearWatchdog()
                         heardSpeech = true
                         lastPartial = partial
                         callback.onPartial(partial)
@@ -392,7 +441,7 @@ object ReliableSpeechRecognizerHelper {
         private fun handleSoftRetry(error: Int) {
             if (cancelled || finished) return
             val elapsedMs = System.currentTimeMillis() - startedAtMs
-            val maxAttempts = (providers.size + 1).coerceIn(2, 4)
+            val maxAttempts = providers.size.coerceIn(2, 4)
 
             val isImmediateHardwareOrClientGlitch =
                 error == SpeechRecognizer.ERROR_CLIENT ||
@@ -401,15 +450,17 @@ object ReliableSpeechRecognizerHelper {
                     error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
                     error == SpeechRecognizer.ERROR_SERVER ||
                     error == SpeechRecognizer.ERROR_NETWORK ||
-                    elapsedMs < 1800L
+                    error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                    error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                    elapsedMs < 1600L
 
-            // Automatically retry on a fresh provider if the recognizer glitched early or user hadn't spoken yet
+            // Automatically retry on the next provider if the recognizer glitched early or user hadn't spoken yet
             if (attempt + 1 < maxAttempts && (isImmediateHardwareOrClientGlitch || !heardSpeech)) {
                 attempt++
                 val delayMs = when (error) {
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 450L
                     SpeechRecognizer.ERROR_AUDIO -> 380L
-                    else -> 240L
+                    else -> 260L
                 }
                 mainHandler.postDelayed({ launchAttempt() }, delayMs)
                 return
@@ -418,11 +469,13 @@ object ReliableSpeechRecognizerHelper {
             finished = true
             val msg = when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                    "Koi command sunai nahi diya. Dobara 'Hey Jarvis' boliye."
+                    "Koi clear awaaz sunai nahi di. Mic ke paas boliye ya Google Mic try karein."
                 SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
                     "Network slow hai. Offline commands ya dobara try karein."
+                SpeechRecognizer.ERROR_AUDIO ->
+                    "Mic kisi aur app me busy hai. Dobara tap karein."
                 else ->
-                    "Mic dobara ready ho raha hai (code $error)."
+                    "Mic provider error (code $error) — Google Voice fallback khol raha hoon."
             }
             callback.onFailure(error, msg)
         }

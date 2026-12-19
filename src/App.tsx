@@ -1,5 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Cloud, Code2, Download, Lock, PhoneCall, ShieldCheck, Smartphone, Sparkles } from 'lucide-react';
+import {
+  ArrowLeft,
+  BookOpen,
+  Bot,
+  Briefcase,
+  Cloud,
+  Code2,
+  Download,
+  Lock,
+  PhoneCall,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  Sun,
+} from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { buildAndroidProjectFiles } from './data/androidProjectFiles';
 import { dispatchVoiceCommand, resolveContact } from './engine/commandDispatcher';
@@ -130,16 +144,37 @@ import {
   deleteMemoryFromCloud,
   deleteScheduledReminderFromCloud,
   pushLocalVaultToCloud,
+  queueAndroidDeviceCommand,
+  saveAgentRunToCloud,
   saveExpenseToCloud,
   saveHabitToCloud,
   saveMemoryToCloud,
+  saveResearchReportToCloud,
   saveScheduledReminderToCloud,
   signInWithGoogle,
   signOutJarvis,
+  subscribeAgentWorkspaceSync,
   subscribeAuthState,
   subscribeUserVault,
   upsertUserProfile,
+  type SyncedAgentRun,
+  type SyncedDeviceCommand,
+  type SyncedResearchReport,
 } from './services/cloudSyncService';
+import {
+  clearWorkspaceAccessToken,
+  confirmAgentAction,
+  connectGoogleWorkspacePopup,
+  fetchDailyBriefing,
+  fetchWorkspaceSummary,
+  getWorkspaceAccessToken,
+  runAutonomousAgentMission,
+  type AgentMissionPayload,
+  type DailyBriefingPayload,
+  type DeepResearchJob,
+  type PendingAgentConfirmation,
+  type WorkspaceSummaryPayload,
+} from './services/workspaceClient';
 import { captureMicrophoneVoiceVector, playAssistantChime } from './services/soundEffects';
 import { buildZipArchive } from './utils/zipBuilder';
 import { KotlinSourceExplorer } from './components/KotlinSourceExplorer';
@@ -147,6 +182,10 @@ import { LockMatrixView } from './components/LockMatrixView';
 import { PermissionsGuideView } from './components/PermissionsGuideView';
 import { SuperAssistantSuite } from './components/SuperAssistantSuite';
 import { LiveVoiceCallStudio, type LiveToolCallEvent } from './components/LiveVoiceCallStudio';
+import { AgentMissionPanel } from './components/AgentMissionPanel';
+import { DeepResearchPanel } from './components/DeepResearchPanel';
+import { DailyBriefingPanel } from './components/DailyBriefingPanel';
+import { WorkspaceAndroidPanel } from './components/WorkspaceAndroidPanel';
 import type { PhoneScreenState } from './components/PhoneEmulator';
 import {
   SimulatorWorkspace,
@@ -154,7 +193,17 @@ import {
   type SpeechLocale,
 } from './components/SimulatorWorkspace';
 
-type WorkspaceView = 'simulator' | 'live' | 'suite' | 'source' | 'matrix' | 'permissions';
+type WorkspaceView =
+  | 'live'
+  | 'agent'
+  | 'research'
+  | 'briefing'
+  | 'workspace'
+  | 'simulator'
+  | 'suite'
+  | 'source'
+  | 'matrix'
+  | 'permissions';
 
 const STORAGE_KEYS = {
   contacts: 'voiceassist_contacts_v2',
@@ -179,6 +228,10 @@ const STORAGE_KEYS = {
   scheduledReminders: 'voiceassist_scheduled_reminders_v1',
 };
 
+interface BrowserSpeechRecognitionResultListItem extends ArrayLike<{ transcript: string }> {
+  isFinal?: boolean;
+}
+
 interface BrowserSpeechRecognition {
   lang: string;
   continuous?: boolean;
@@ -186,8 +239,9 @@ interface BrowserSpeechRecognition {
   maxAlternatives: number;
   start: () => void;
   stop: () => void;
-  onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-  onerror: (() => void) | null;
+  abort?: () => void;
+  onresult: ((event: { results: ArrayLike<BrowserSpeechRecognitionResultListItem> }) => void) | null;
+  onerror: ((event?: { error?: string }) => void) | null;
   onend: (() => void) | null;
 }
 
@@ -202,8 +256,29 @@ function loadFromStorage<T>(key: string, fallback: T): T {
 }
 
 export default function App() {
-  const [activeView, setActiveView] = useState<WorkspaceView>('simulator');
+  const [activeView, setActiveView] = useState<WorkspaceView>('live');
   const [brainMode, setBrainMode] = useState<AssistantBrainMode>('gemini');
+  const [workspaceAccessToken, setWorkspaceAccessToken] = useState<string | null>(() =>
+    getWorkspaceAccessToken()
+  );
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [workspaceData, setWorkspaceData] = useState<WorkspaceSummaryPayload | null>(null);
+
+  const [agentBusy, setAgentBusy] = useState(false);
+  const [agentError, setAgentError] = useState<string | null>(null);
+  const [activeAgentMission, setActiveAgentMission] = useState<AgentMissionPayload | null>(null);
+  const [pendingAgentConfirmation, setPendingAgentConfirmation] =
+    useState<PendingAgentConfirmation | null>(null);
+
+  const [pendingResearchTopic, setPendingResearchTopic] = useState<string>('');
+  const [dailyBriefing, setDailyBriefing] = useState<DailyBriefingPayload | null>(null);
+  const [briefingLoading, setBriefingLoading] = useState(false);
+  const [briefingError, setBriefingError] = useState<string | null>(null);
+
+  const [syncedAgentRuns, setSyncedAgentRuns] = useState<SyncedAgentRun[]>([]);
+  const [syncedResearchReports, setSyncedResearchReports] = useState<SyncedResearchReport[]>([]);
+  const [syncedDeviceCommands, setSyncedDeviceCommands] = useState<SyncedDeviceCommand[]>([]);
   const [aiDepthMode, setAiDepthMode] = useState<AiBrainDepthMode>('auto');
   const [aiPersona, setAiPersona] = useState<AiPersonaMode>('companion');
   const [expressiveVoiceEnabled, setExpressiveVoiceEnabled] = useState(true);
@@ -340,6 +415,9 @@ export default function App() {
   const wakeRecognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const isSpeakingRef = useRef<boolean>(false);
+  const studioVadTimerRef = useRef<number | null>(null);
+  const studioAudioCtxRef = useRef<AudioContext | null>(null);
 
   const SpeechRecognitionCtor =
     typeof window !== 'undefined'
@@ -436,7 +514,16 @@ export default function App() {
       onSyncError: (msg) => setCloudError(msg),
     });
 
-    return () => unsubVault();
+    const unsubAgentSync = subscribeAgentWorkspaceSync(cloudUser.uid, {
+      onAgentRuns: setSyncedAgentRuns,
+      onResearchReports: setSyncedResearchReports,
+      onDeviceCommands: setSyncedDeviceCommands,
+    });
+
+    return () => {
+      unsubVault();
+      unsubAgentSync();
+    };
   }, [cloudUser, speechLocale, voiceProfile.assistantGender, voiceProfile.assistantName, voiceProfile.greetingPrefix]);
 
   useEffect(() => {
@@ -489,8 +576,19 @@ export default function App() {
         if (chosen) {
           utterance.voice = chosen;
         }
+        utterance.onstart = () => {
+          isSpeakingRef.current = true;
+        };
+        utterance.onend = () => {
+          isSpeakingRef.current = false;
+        };
+        utterance.onerror = () => {
+          isSpeakingRef.current = false;
+        };
+        isSpeakingRef.current = true;
         window.speechSynthesis.speak(utterance);
       } catch {
+        isSpeakingRef.current = false;
         // Ignore TTS failures in headless Chromium
       }
     },
@@ -506,6 +604,7 @@ export default function App() {
         activeAudioRef.current.pause();
         activeAudioRef.current = null;
       }
+      isSpeakingRef.current = false;
       if ('speechSynthesis' in window) {
         try {
           window.speechSynthesis.cancel();
@@ -543,16 +642,23 @@ export default function App() {
             audio.volume = Math.max(0, Math.min(1, voiceProfile.speechVolume));
             audio.playbackRate = Math.max(0.75, Math.min(1.35, voiceProfile.speechRate));
             activeAudioRef.current = audio;
+            isSpeakingRef.current = true;
             audio.onended = () => {
+              isSpeakingRef.current = false;
               if (activeAudioRef.current === audio) {
                 activeAudioRef.current = null;
               }
             };
+            audio.onerror = () => {
+              isSpeakingRef.current = false;
+            };
             void audio.play().catch(() => {
+              isSpeakingRef.current = false;
               // Autoplay blocked in headless browser; skip silently
             });
           })
           .catch((err) => {
+            isSpeakingRef.current = false;
             if (controller.signal.aborted) return;
             if (err instanceof DOMException && err.name === 'AbortError') return;
             speakWithBrowserFallback(text);
@@ -3037,8 +3143,19 @@ export default function App() {
 
   // Hands-free "Hey Jarvis" browser wake-word listener when toggled On
   useEffect(() => {
-    if (!wakeWordEnabled || !SpeechRecognitionCtor || isListeningMic) {
-      wakeRecognitionRef.current?.stop();
+    if (
+      !wakeWordEnabled ||
+      !SpeechRecognitionCtor ||
+      isListeningMic ||
+      isStudioMicRecording ||
+      activeView === 'live'
+    ) {
+      try {
+        wakeRecognitionRef.current?.abort?.();
+        wakeRecognitionRef.current?.stop();
+      } catch {
+        // Ignore
+      }
       wakeRecognitionRef.current = null;
       return;
     }
@@ -3049,15 +3166,21 @@ export default function App() {
     wakeRec.lang = speechLocale;
     wakeRec.continuous = true;
     wakeRec.interimResults = true;
-    wakeRec.maxAlternatives = 1;
+    wakeRec.maxAlternatives = 2;
 
     wakeRec.onresult = (event) => {
+      // Ignore microphone pickup while assistant is speaking out loud (prevents self-echo loop!)
+      if (isSpeakingRef.current) return;
       const len = event.results.length;
       const latest = event.results[len - 1]?.[0]?.transcript?.trim() ?? '';
       if (!latest) return;
       const wake = detectWakeWord(latest, voiceProfile.assistantName);
       if (wake.hasWakeWord) {
-        wakeRec.stop();
+        try {
+          wakeRec.stop();
+        } catch {
+          // ignore
+        }
         setCommandInput(latest);
         void runCommandPipeline(latest);
       }
@@ -3068,7 +3191,7 @@ export default function App() {
     };
 
     wakeRec.onend = () => {
-      if (!cancelled && wakeWordEnabled && !isListeningMic) {
+      if (!cancelled && wakeWordEnabled && !isListeningMic && !isStudioMicRecording) {
         window.setTimeout(() => {
           if (!cancelled) {
             try {
@@ -3077,7 +3200,7 @@ export default function App() {
               // Ignore already-started recognition
             }
           }
-        }, 450);
+        }, 500);
       }
     };
 
@@ -3091,6 +3214,7 @@ export default function App() {
     return () => {
       cancelled = true;
       try {
+        wakeRec.abort?.();
         wakeRec.stop();
       } catch {
         // Ignore
@@ -3099,67 +3223,209 @@ export default function App() {
     };
   }, [
     SpeechRecognitionCtor,
+    activeView,
     isListeningMic,
+    isStudioMicRecording,
     runCommandPipeline,
     speechLocale,
     voiceProfile.assistantName,
     wakeWordEnabled,
   ]);
 
+  const stopAllActiveSpeechPlayback = () => {
+    ttsAbortRef.current?.abort();
+    ttsAbortRef.current = null;
+    if (activeAudioRef.current) {
+      activeAudioRef.current.pause();
+      activeAudioRef.current = null;
+    }
+    isSpeakingRef.current = false;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
   const handleToggleMic = () => {
     if (!SpeechRecognitionCtor) return;
     if (isListeningMic) {
-      recognitionRef.current?.stop();
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
       setIsListeningMic(false);
+      setActiveOverlay((prev) => (prev ? { ...prev, isListening: false } : null));
       return;
     }
 
-    const Ctor = SpeechRecognitionCtor as new () => BrowserSpeechRecognition;
-    const recognition = new Ctor();
-    recognition.lang = speechLocale;
-    recognition.interimResults = false;
-    recognition.maxAlternatives = 1;
+    // Stop any wake listener & TTS audio cleanly BEFORE opening the command microphone
+    const hadWakeMic = Boolean(wakeRecognitionRef.current);
+    if (wakeRecognitionRef.current) {
+      try {
+        wakeRecognitionRef.current.abort?.();
+        wakeRecognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      wakeRecognitionRef.current = null;
+    }
+    stopAllActiveSpeechPlayback();
+    setApiError(null);
 
-    const liveVectorPromise: Promise<number[] | null> =
-      voiceProfile.ownerVoiceLockEnabled &&
-      voiceProfile.ownerVoiceprint &&
-      voiceProfile.simulatedSpeaker === 'owner'
-        ? captureMicrophoneVoiceVector(1400).catch(() => null)
-        : Promise.resolve(null);
+    const startCommandRecognition = () => {
+      const Ctor = SpeechRecognitionCtor as new () => BrowserSpeechRecognition;
+      const recognition = new Ctor();
+      recognition.lang = speechLocale;
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 5;
 
-    recognition.onresult = (event) => {
-      const transcript = event.results[0]?.[0]?.transcript?.trim();
-      setIsListeningMic(false);
-      if (transcript) {
-        setCommandInput(transcript);
-        void liveVectorPromise.then((liveVoiceVector) =>
-          runCommandPipeline(transcript, { liveVoiceVector })
+      let latestInterim = '';
+      let deliveredFinal = false;
+
+      const liveVectorPromise: Promise<number[] | null> =
+        voiceProfile.ownerVoiceLockEnabled &&
+        voiceProfile.ownerVoiceprint &&
+        voiceProfile.simulatedSpeaker === 'owner'
+          ? captureMicrophoneVoiceVector(1400).catch(() => null)
+          : Promise.resolve(null);
+
+      recognition.onresult = (event) => {
+        let finalText = '';
+        let interimText = '';
+        for (let i = 0; i < event.results.length; i++) {
+          const res = event.results[i];
+          const text = res?.[0]?.transcript?.trim() ?? '';
+          if (!text) continue;
+          if (res?.isFinal) {
+            finalText += (finalText ? ' ' : '') + text;
+          } else {
+            interimText += (interimText ? ' ' : '') + text;
+          }
+        }
+        const liveText = (finalText || interimText).trim();
+        if (liveText) {
+          latestInterim = liveText;
+          setCommandInput(liveText);
+          setActiveOverlay((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  statusLabel: `Sun raha hoon (${speechLocale})...`,
+                  transcript: `"${liveText}"`,
+                  isListening: true,
+                }
+              : null
+          );
+        }
+
+        if (finalText.trim() && !deliveredFinal) {
+          deliveredFinal = true;
+          setIsListeningMic(false);
+          const clean = finalText.trim();
+          setCommandInput(clean);
+          void liveVectorPromise.then((liveVoiceVector) =>
+            runCommandPipeline(clean, { liveVoiceVector })
+          );
+        }
+      };
+
+      recognition.onerror = (ev) => {
+        const errCode = ev?.error || '';
+        setIsListeningMic(false);
+        // Rescue captured interim speech on timeout/no-speech/aborted
+        if (!deliveredFinal && latestInterim.trim()) {
+          deliveredFinal = true;
+          const rescued = latestInterim.trim();
+          setCommandInput(rescued);
+          void liveVectorPromise.then((liveVoiceVector) =>
+            runCommandPipeline(rescued, { liveVoiceVector })
+          );
+          return;
+        }
+        const errMessage =
+          errCode === 'not-allowed' || errCode === 'service-not-allowed'
+            ? 'Microphone permission blocked hai — browser address bar me Mic Allow karein.'
+            : errCode === 'audio-capture'
+              ? 'Microphone device nahi mila ya kisi aur app me busy hai.'
+              : errCode === 'network'
+                ? 'Browser speech service ke liye network issue hai — HD AI Mic try karein.'
+                : errCode === 'no-speech'
+                  ? 'Koi clear awaaz sunai nahi di. Mic ke paas boliye ya HD AI Mic use karein.'
+                  : errCode
+                    ? `Mic error (${errCode}) — HD AI Mic try karein.`
+                    : '';
+        if (errMessage) {
+          setApiError(errMessage);
+        }
+        setActiveOverlay((prev) =>
+          prev
+            ? {
+                ...prev,
+                statusLabel: 'Mic Standby',
+                spokenResponse: errMessage || 'Mic ready hai — dobara Speak dabayein.',
+                isListening: false,
+              }
+            : null
         );
+      };
+
+      recognition.onend = () => {
+        setIsListeningMic(false);
+        if (!deliveredFinal && latestInterim.trim()) {
+          deliveredFinal = true;
+          const rescued = latestInterim.trim();
+          setCommandInput(rescued);
+          void liveVectorPromise.then((liveVoiceVector) =>
+            runCommandPipeline(rescued, { liveVoiceVector })
+          );
+          return;
+        }
+        setActiveOverlay((prev) => (prev?.isListening ? { ...prev, isListening: false } : prev));
+      };
+
+      recognitionRef.current = recognition;
+      setIsListeningMic(true);
+      setActiveOverlay({
+        statusLabel: `Mic OPEN (${speechLocale}) — Boliye...`,
+        transcript: `${voiceProfile.assistantName} sun raha hai...`,
+        spokenResponse: '',
+        result: null,
+        isListening: true,
+      });
+      try {
+        recognition.start();
+      } catch {
+        setIsListeningMic(false);
+        setApiError('Mic start nahi ho paaya — dobara Speak dabayein ya HD AI Mic use karein.');
       }
     };
-    recognition.onerror = () => setIsListeningMic(false);
-    recognition.onend = () => setIsListeningMic(false);
 
-    if (voiceProfile.playWakeChime) {
-      playAssistantChime('wake', voiceProfile.soundTheme, voiceProfile.speechVolume);
+    if (hadWakeMic) {
+      window.setTimeout(startCommandRecognition, 150);
+    } else {
+      startCommandRecognition();
     }
-
-    recognitionRef.current = recognition;
-    setIsListeningMic(true);
-    setActiveOverlay({
-      statusLabel: `Listening (${speechLocale})...`,
-      transcript: `Boliye — ${voiceProfile.assistantName} sun raha hai`,
-      spokenResponse: '',
-      result: null,
-      isListening: true,
-    });
-    recognition.start();
   };
 
-  // Direct Gemini Neural Studio Mic (Captures noise-suppressed audio -> sends directly to /api/assistant/understand-audio)
+  // Direct Gemini Neural Studio Mic (Captures noise-suppressed audio with auto-silence stop -> sends directly to /api/assistant/understand-audio)
   const handleToggleStudioMic = async () => {
     if (isStudioMicRecording && studioRecorderRef.current) {
-      studioRecorderRef.current.stop();
+      if (studioVadTimerRef.current !== null) {
+        window.clearInterval(studioVadTimerRef.current);
+        studioVadTimerRef.current = null;
+      }
+      if (studioAudioCtxRef.current && studioAudioCtxRef.current.state !== 'closed') {
+        void studioAudioCtxRef.current.close();
+        studioAudioCtxRef.current = null;
+      }
+      if (studioRecorderRef.current.state !== 'inactive') {
+        studioRecorderRef.current.stop();
+      }
       setIsStudioMicRecording(false);
       return;
     }
@@ -3168,6 +3434,18 @@ export default function App() {
       setApiError('Direct Studio Audio recording is not supported in this browser.');
       return;
     }
+
+    // Release wake listener & active TTS cleanly before opening raw HD audio mic
+    if (wakeRecognitionRef.current) {
+      try {
+        wakeRecognitionRef.current.abort?.();
+        wakeRecognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      wakeRecognitionRef.current = null;
+    }
+    stopAllActiveSpeechPlayback();
 
     try {
       setApiError(null);
@@ -3181,25 +3459,101 @@ export default function App() {
         video: false,
       });
 
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
         ? 'audio/webm;codecs=opus'
         : MediaRecorder.isTypeSupported('audio/webm')
           ? 'audio/webm'
-          : 'audio/mp4';
+          : MediaRecorder.isTypeSupported('audio/mp4')
+            ? 'audio/mp4'
+            : '';
 
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+      const resolvedMime = (preferredMime || recorder.mimeType || 'audio/webm').split(';')[0];
       studioAudioChunksRef.current = [];
       studioRecorderRef.current = recorder;
+
+      // Live RMS & Auto-Silence Stop so user doesn't even have to click Stop manually!
+      let heardVoice = false;
+      let lastVoiceMs = Date.now();
+      const startedMs = lastVoiceMs;
+      let noiseFloor = 0.008;
+      try {
+        const vadCtx = new AudioContext();
+        if (vadCtx.state === 'suspended') {
+          await vadCtx.resume();
+        }
+        studioAudioCtxRef.current = vadCtx;
+        const src = vadCtx.createMediaStreamSource(stream);
+        const analyser = vadCtx.createAnalyser();
+        analyser.fftSize = 1024;
+        src.connect(analyser);
+        const timeBuf = new Float32Array(analyser.fftSize);
+
+        studioVadTimerRef.current = window.setInterval(() => {
+          if (recorder.state !== 'recording') return;
+          analyser.getFloatTimeDomainData(timeBuf);
+          let sumSq = 0;
+          for (let i = 0; i < timeBuf.length; i++) {
+            sumSq += timeBuf[i] * timeBuf[i];
+          }
+          const rms = Math.sqrt(sumSq / timeBuf.length);
+          const threshold = Math.max(0.012, Math.min(0.05, noiseFloor * 2.2));
+          const now = Date.now();
+          if (!heardVoice) {
+            if (rms < threshold) {
+              noiseFloor = noiseFloor * 0.9 + rms * 0.1;
+            } else {
+              heardVoice = true;
+              lastVoiceMs = now;
+              setActiveOverlay((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      statusLabel: 'HD AI Mic · Voice Detected!',
+                      transcript: 'Sun raha hoon... chup hote hi auto-send hoga (ya Stop dabayein)',
+                    }
+                  : prev
+              );
+            }
+          } else if (rms > threshold * 0.7) {
+            lastVoiceMs = now;
+          } else if (now - lastVoiceMs >= 1450) {
+            // Auto-stop cleanly after 1.45s silence
+            recorder.stop();
+          }
+
+          if (now - startedMs >= 12000) {
+            recorder.stop();
+          }
+        }, 120);
+      } catch {
+        // Continue with manual stop if AudioContext is unavailable
+      }
 
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) studioAudioChunksRef.current.push(ev.data);
       };
 
       recorder.onstop = () => {
+        if (studioVadTimerRef.current !== null) {
+          window.clearInterval(studioVadTimerRef.current);
+          studioVadTimerRef.current = null;
+        }
+        if (studioAudioCtxRef.current && studioAudioCtxRef.current.state !== 'closed') {
+          void studioAudioCtxRef.current.close();
+          studioAudioCtxRef.current = null;
+        }
         stream.getTracks().forEach((t) => t.stop());
         studioRecorderRef.current = null;
-        const blob = new Blob(studioAudioChunksRef.current, { type: mimeType.split(';')[0] });
-        if (blob.size < 400) return;
+        setIsStudioMicRecording(false);
+        const blob = new Blob(studioAudioChunksRef.current, { type: resolvedMime });
+        if (blob.size < 400) {
+          setApiError('Koi clear audio record nahi hua — mic permission aur volume check karein.');
+          setActiveOverlay(null);
+          return;
+        }
 
         const reader = new FileReader();
         reader.onloadend = () => {
@@ -3219,7 +3573,7 @@ export default function App() {
 
           void understandAudioWithJarvisAi({
             audioBase64: base64,
-            mimeType: mimeType.split(';')[0] || 'audio/webm',
+            mimeType: resolvedMime || 'audio/webm',
             assistantName: voiceProfile.assistantName,
             greetingPrefix: voiceProfile.greetingPrefix,
             greetingMode: voiceProfile.greetingMode,
@@ -3330,13 +3684,10 @@ export default function App() {
         reader.readAsDataURL(blob);
       };
 
-      if (voiceProfile.playWakeChime) {
-        playAssistantChime('wake', voiceProfile.soundTheme, voiceProfile.speechVolume);
-      }
       setIsStudioMicRecording(true);
       setActiveOverlay({
-        statusLabel: 'Studio HD AI Mic Recording...',
-        transcript: 'Boliye — tap "Stop & Send Audio" when done',
+        statusLabel: 'Studio HD AI Mic OPEN...',
+        transcript: 'Boliye — chup hote hi auto-send hoga (ya Stop dabayein)',
         spokenResponse: '',
         result: null,
         isListening: true,
@@ -3349,6 +3700,8 @@ export default function App() {
   };
 
   // Handle tool calls triggered mid-conversation during a Real-Time Gemini 4 Live Voice Call
+  const handleRunAgentMissionRef = useRef<((goal: string) => Promise<void>) | null>(null);
+
   const handleLiveToolCall = useCallback(
     (ev: LiveToolCallEvent) => {
       const args = ev.args;
@@ -3377,8 +3730,63 @@ export default function App() {
         }
         return;
       }
+      if (ev.name === 'draft_workspace_action') {
+        const actionType =
+          String(args.actionType || '') === 'create_calendar_event'
+            ? 'create_calendar_event'
+            : 'send_gmail';
+        const subject = String(args.subject || 'New Action').trim();
+        setPendingAgentConfirmation({
+          id: `cfm_live_${Date.now()}`,
+          actionType,
+          title:
+            actionType === 'send_gmail'
+              ? `Confirm Email: ${subject}`
+              : `Confirm Calendar Event: ${subject}`,
+          summary:
+            actionType === 'send_gmail'
+              ? `To: ${String(args.to || '(enter recipient)')}`
+              : `Start: ${String(args.startIso || '(confirm time)')}`,
+          payload: {
+            to: String(args.to || ''),
+            subject,
+            eventSummary: subject,
+            body: String(args.body || ''),
+            startIso: String(args.startIso || ''),
+            endIso: String(args.endIso || ''),
+            location: String(args.location || ''),
+          },
+        });
+        setActiveView('agent');
+        return;
+      }
+      if (ev.name === 'run_agent_mission') {
+        const goal = String(args.goal || '').trim();
+        if (goal) {
+          setActiveView('agent');
+          void handleRunAgentMissionRef.current?.(goal);
+        }
+        return;
+      }
+      if (ev.name === 'start_deep_research') {
+        const topic = String(args.topic || '').trim();
+        if (topic) {
+          setPendingResearchTopic(topic);
+          setActiveView('research');
+        }
+        return;
+      }
       if (ev.name === 'execute_phone_action') {
         const actionType = String(args.actionType || '').toLowerCase();
+        const commandText = String(args.command || `${actionType} ${String(args.target || '')}`).trim();
+        if (cloudUser && commandText) {
+          void queueAndroidDeviceCommand(cloudUser.uid, {
+            commandText,
+            actionType: actionType || 'general',
+            target: String(args.target || args.routine || ''),
+            source: 'live_call',
+          }).catch(() => {});
+        }
         if (actionType === 'torch') {
           setHardware((prev) => ({ ...prev, flashlightOn: args.enabled !== false }));
         } else if (actionType === 'dnd') {
@@ -3424,7 +3832,259 @@ export default function App() {
         }
       }
     },
-    [handleAddExpense, handleAddMemory, handleCheckHabitToday, handleScheduleSpeakingReminder]
+    [cloudUser, handleAddExpense, handleAddMemory, handleCheckHabitToday, handleScheduleSpeakingReminder]
+  );
+
+  const handleRefreshWorkspace = useCallback(async () => {
+    if (!getWorkspaceAccessToken()) {
+      setWorkspaceAccessToken(null);
+      return;
+    }
+    setWorkspaceLoading(true);
+    setWorkspaceError(null);
+    try {
+      const summary = await fetchWorkspaceSummary();
+      setWorkspaceData(summary);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to sync Google Workspace.';
+      setWorkspaceError(msg);
+      if (!getWorkspaceAccessToken()) {
+        setWorkspaceAccessToken(null);
+      }
+    } finally {
+      setWorkspaceLoading(false);
+    }
+  }, []);
+
+  const handleConnectWorkspace = useCallback(async () => {
+    setWorkspaceLoading(true);
+    setWorkspaceError(null);
+    try {
+      const { accessToken } = await connectGoogleWorkspacePopup();
+      setWorkspaceAccessToken(accessToken);
+      const summary = await fetchWorkspaceSummary();
+      setWorkspaceData(summary);
+    } catch (err) {
+      setWorkspaceError(
+        err instanceof Error ? err.message : 'Could not connect Google Workspace.'
+      );
+    } finally {
+      setWorkspaceLoading(false);
+    }
+  }, []);
+
+  const handleQueueAndroidCommand = useCallback(
+    async (commandText: string, actionType: string, target?: string) => {
+      const clean = commandText.trim();
+      if (!clean) return;
+      if (cloudUser) {
+        await queueAndroidDeviceCommand(cloudUser.uid, {
+          commandText: clean,
+          actionType,
+          target,
+          source: 'web',
+        });
+      }
+      // Also mirror immediately inside the local simulator state
+      void runCommandPipeline(clean);
+    },
+    [cloudUser, runCommandPipeline]
+  );
+
+  const handleRunAgentMission = useCallback(
+    async (goal: string) => {
+      setAgentBusy(true);
+      setAgentError(null);
+      try {
+        const mission = await runAutonomousAgentMission({
+          goal,
+          assistantName: voiceProfile.assistantName,
+          locale: speechLocale,
+          memories: memories.slice(0, 12).map((m) => ({ key: m.key, fact: m.fact })),
+          reminders: scheduledReminders
+            .slice(0, 8)
+            .map((r) => ({ title: r.title, dueAtMs: r.dueAtMs, status: r.status })),
+          habits: habits.slice(0, 8).map((h) => ({ name: h.name, streak: h.streak })),
+        });
+        setActiveAgentMission(mission);
+        setPendingAgentConfirmation(mission.pendingConfirmation);
+
+        // Execute safe non-destructive side effects returned by the agent
+        for (const eff of mission.clientSideEffects) {
+          if (eff.kind === 'schedule_reminder') {
+            const title = String(eff.payload.title || 'Agent Reminder').trim();
+            const delayMinutes = Math.max(1, Number(eff.payload.delayMinutes || 10));
+            handleScheduleSpeakingReminder(title, computeReminderDueAtMs({ delayMinutes }));
+          } else if (eff.kind === 'save_memory') {
+            const fact = String(eff.payload.fact || eff.payload.title || '').trim();
+            const key = String(eff.payload.key || fact.split(/\s+/).slice(0, 3).join(' ')).trim();
+            if (fact) handleAddMemory(key, fact, inferMemoryCategory(fact));
+          } else if (eff.kind === 'android_command') {
+            const cmd = String(eff.payload.command || eff.payload.title || '').trim();
+            const actType = String(eff.payload.actionType || 'voice_command');
+            if (cmd) {
+              if (cloudUser) {
+                void queueAndroidDeviceCommand(cloudUser.uid, {
+                  commandText: cmd,
+                  actionType: actType,
+                  target: String(eff.payload.target || ''),
+                  source: 'agent',
+                }).catch(() => {});
+              }
+              void runCommandPipeline(cmd);
+            }
+          } else if (eff.kind === 'start_research') {
+            const t = String(eff.payload.topic || eff.payload.title || '').trim();
+            if (t) {
+              setPendingResearchTopic(t);
+              setActiveView('research');
+            }
+          }
+        }
+
+        if (cloudUser) {
+          void saveAgentRunToCloud(cloudUser.uid, {
+            id: mission.id,
+            goal: mission.goal,
+            status: mission.status,
+            stepCount: mission.steps.length,
+            summary: mission.summaryMarkdown.replace(/\*\*/g, '').slice(0, 1000),
+            spokenReply: mission.spokenReply,
+          }).catch(() => {});
+        }
+
+        if (mission.spokenReply) {
+          speakFeedback(mission.spokenReply);
+        }
+      } catch (err) {
+        setAgentError(err instanceof Error ? err.message : 'Unable to run autonomous mission.');
+      } finally {
+        setAgentBusy(false);
+      }
+    },
+    [
+      cloudUser,
+      habits,
+      handleAddMemory,
+      handleScheduleSpeakingReminder,
+      memories,
+      runCommandPipeline,
+      scheduledReminders,
+      speakFeedback,
+      speechLocale,
+      voiceProfile.assistantName,
+    ]
+  );
+
+  useEffect(() => {
+    handleRunAgentMissionRef.current = handleRunAgentMission;
+  }, [handleRunAgentMission]);
+
+  const handleConfirmAgentAction = useCallback(
+    async (editedPayload: Record<string, unknown>) => {
+      if (!pendingAgentConfirmation) return;
+      setAgentError(null);
+      try {
+        const res = await confirmAgentAction({
+          actionType: pendingAgentConfirmation.actionType,
+          payload: editedPayload,
+        });
+        if (res.dispatchToAndroid) {
+          const contact = String(editedPayload.contactTarget || editedPayload.to || '').trim();
+          const msgBody = String(editedPayload.body || '').trim();
+          const cmdText =
+            pendingAgentConfirmation.actionType === 'android_whatsapp'
+              ? `WhatsApp ${contact}: ${msgBody}`
+              : `Call ${contact}`;
+          if (cloudUser) {
+            await queueAndroidDeviceCommand(cloudUser.uid, {
+              commandText: cmdText,
+              actionType: pendingAgentConfirmation.actionType,
+              target: contact,
+              source: 'agent',
+            });
+          }
+          void runCommandPipeline(cmdText, { confirmed: true });
+        }
+        if (activeAgentMission && cloudUser) {
+          void saveAgentRunToCloud(cloudUser.uid, {
+            id: activeAgentMission.id,
+            goal: activeAgentMission.goal,
+            status: 'completed',
+            stepCount: activeAgentMission.steps.length,
+            summary: `${activeAgentMission.summaryMarkdown.slice(0, 800)} — Confirmed & executed.`,
+            spokenReply: res.spokenReply,
+          }).catch(() => {});
+        }
+        setPendingAgentConfirmation(null);
+        if (workspaceAccessToken) {
+          void handleRefreshWorkspace();
+        }
+        speakFeedback(res.spokenReply);
+      } catch (err) {
+        setAgentError(
+          err instanceof Error ? err.message : 'Failed to execute confirmed action.'
+        );
+      }
+    },
+    [
+      activeAgentMission,
+      cloudUser,
+      handleRefreshWorkspace,
+      pendingAgentConfirmation,
+      runCommandPipeline,
+      speakFeedback,
+      workspaceAccessToken,
+    ]
+  );
+
+  const handleResearchCompleted = useCallback(
+    (job: DeepResearchJob) => {
+      if (!cloudUser) return;
+      void saveResearchReportToCloud(cloudUser.uid, {
+        id: job.id,
+        topic: job.topic,
+        status: job.status === 'failed' ? 'failed' : 'completed',
+        executiveSummary: job.executiveSummary || 'Report completed.',
+        reportMarkdown: job.reportMarkdown || job.executiveSummary || 'No content.',
+        citationCount: job.citations.length,
+      }).catch(() => {});
+    },
+    [cloudUser]
+  );
+
+  const handleRefreshBriefing = useCallback(
+    async (city: string) => {
+      setBriefingLoading(true);
+      setBriefingError(null);
+      try {
+        const res = await fetchDailyBriefing({
+          assistantName: voiceProfile.assistantName,
+          userName: cloudUser?.displayName?.split(' ')[0] || 'Boss',
+          locale: speechLocale,
+          city,
+          reminders: scheduledReminders
+            .filter((r) => r.status === 'pending')
+            .slice(0, 10)
+            .map((r) => ({ title: r.title, dueAtMs: r.dueAtMs, status: r.status })),
+          habits: habits.slice(0, 8).map((h) => ({ name: h.name, streak: h.streak })),
+        });
+        setDailyBriefing(res);
+      } catch (err) {
+        setBriefingError(
+          err instanceof Error ? err.message : 'Could not generate daily briefing.'
+        );
+      } finally {
+        setBriefingLoading(false);
+      }
+    },
+    [
+      cloudUser?.displayName,
+      habits,
+      scheduledReminders,
+      speechLocale,
+      voiceProfile.assistantName,
+    ]
   );
 
   const handleTriggerAssist = () => {
@@ -3705,151 +4365,135 @@ export default function App() {
     void runCommandPipeline(utterance, { overrideLockMode: targetLockMode });
   };
 
-  const navItems: { id: WorkspaceView; label: string; icon: typeof Smartphone }[] = [
-    { id: 'simulator', label: 'Live Simulator', icon: Smartphone },
-    { id: 'live', label: 'Live Voice Call', icon: PhoneCall },
-    { id: 'suite', label: 'AI Super Suite', icon: Sparkles },
-    { id: 'source', label: 'Kotlin Source', icon: Code2 },
-    { id: 'matrix', label: 'Lock-Screen Matrix', icon: Lock },
-    { id: 'permissions', label: 'Permissions & Guide', icon: ShieldCheck },
+  const primaryNavItems: { id: WorkspaceView; label: string; mobileLabel: string; icon: typeof PhoneCall }[] = [
+    { id: 'live', label: 'Live Call', mobileLabel: 'Live', icon: PhoneCall },
+    { id: 'agent', label: 'Agent', mobileLabel: 'Agent', icon: Bot },
+    { id: 'research', label: 'Research', mobileLabel: 'Research', icon: BookOpen },
+    { id: 'briefing', label: 'Briefing', mobileLabel: 'Briefing', icon: Sun },
+    { id: 'workspace', label: 'Workspace', mobileLabel: 'Workspace', icon: Briefcase },
   ];
 
-  const activeNavTitle = navItems.find((item) => item.id === activeView)?.label ?? 'Live Simulator';
+  const androidToolTabs: { id: WorkspaceView; label: string; icon: typeof Smartphone }[] = [
+    { id: 'simulator', label: 'Phone Simulator', icon: Smartphone },
+    { id: 'suite', label: 'Vault & Vision', icon: Sparkles },
+    { id: 'source', label: 'Android APK Code', icon: Code2 },
+    { id: 'matrix', label: 'Lock-Screen Rules', icon: Lock },
+    { id: 'permissions', label: 'Setup Guide', icon: ShieldCheck },
+  ];
+
+  const isInAndroidTools =
+    activeView === 'simulator' ||
+    activeView === 'suite' ||
+    activeView === 'source' ||
+    activeView === 'matrix' ||
+    activeView === 'permissions';
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
-      <div className="mx-auto flex min-h-screen max-w-[1440px] flex-col md:flex-row">
-        {/* Desktop Sidebar Navigation (240px) */}
-        <aside className="hidden w-60 shrink-0 flex-col border-r border-slate-200 bg-white md:flex">
-          <div className="border-b border-slate-200 px-6 py-5">
-            <span className="font-display text-lg font-bold tracking-tight text-slate-950 whitespace-nowrap">
-              VoiceAssist Studio
-            </span>
-          </div>
+      <div className="flex min-h-screen flex-col">
+        {/* Clean 3-Zone Top Bar Contract (Brand | 5 Single-Line Nav Links | 1 Primary Account Action) */}
+        <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-md">
+          <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-8 px-4 sm:px-6 lg:px-8">
+            <button
+              type="button"
+              onClick={() => setActiveView('live')}
+              className="flex shrink-0 items-center gap-2 font-display text-base font-bold tracking-tight text-slate-950 whitespace-nowrap"
+            >
+              <span>{voiceProfile.assistantName}</span>
+            </button>
 
-          <nav aria-label="Workspace sections" className="flex-1 space-y-1 p-3">
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const isActive = activeView === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveView(item.id)}
-                  aria-current={isActive ? 'page' : undefined}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
-                    isActive
-                      ? 'bg-emerald-50 text-emerald-900'
-                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-950'
-                  }`}
-                >
-                  <Icon
-                    className={`h-4 w-4 shrink-0 ${
-                      isActive ? 'text-emerald-700' : 'text-slate-400'
+            <nav aria-label="Primary navigation" className="hidden items-center gap-6 md:flex">
+              {primaryNavItems.map((item) => {
+                const isActive =
+                  activeView === item.id || (item.id === 'workspace' && isInAndroidTools);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveView(item.id)}
+                    aria-current={isActive ? 'page' : undefined}
+                    className={`whitespace-nowrap py-1 text-sm font-medium transition-colors ${
+                      isActive
+                        ? 'text-emerald-800'
+                        : 'text-slate-600 hover:text-slate-950'
                     }`}
-                  />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
-          </nav>
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </nav>
 
-          <div className="border-t border-slate-200 p-4 text-xs text-slate-500">
-            <p className="font-medium text-slate-800">Android Jarvis Stack</p>
-            <p className="mt-1 leading-relaxed">
-              Kotlin · VoiceInteractionService · NotificationListenerService · RemoteInput · Gemini
-            </p>
-          </div>
-        </aside>
-
-        {/* Main Workspace Area */}
-        <div className="flex min-w-0 flex-1 flex-col">
-          <header className="flex items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 py-3.5 sm:px-6 lg:px-8">
-            <div className="flex min-w-0 items-center gap-2 text-sm">
-              <span className="font-display font-semibold text-slate-950 md:hidden whitespace-nowrap">
-                VoiceAssist Studio
-              </span>
-              <span className="hidden text-slate-400 md:inline">Jarvis Mobile Workbench</span>
-              <span className="hidden text-slate-300 md:inline" aria-hidden="true">
-                /
-              </span>
-              <h1 className="hidden truncate font-display text-sm font-semibold text-slate-900 md:block">
-                {activeNavTitle}
-              </h1>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  if (cloudUser) {
-                    setActiveView('suite');
-                  } else {
-                    void handleSignInGoogle();
-                  }
-                }}
-                className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
-                  cloudUser
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <Cloud className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">
-                  {cloudUser ? 'Cloud Synced' : 'Sign In & Sync'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleDownloadProjectZip}
-                className="flex items-center gap-2 rounded-lg bg-emerald-800 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-emerald-900 whitespace-nowrap shrink-0"
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span className="sm:hidden">Export ZIP</span>
-                <span className="hidden sm:inline">Download Android Project</span>
-              </button>
-            </div>
-          </header>
-
-          {/* Mobile Section Navigation */}
-          <nav
-            aria-label="Mobile workspace sections"
-            className="grid grid-cols-6 gap-1 border-b border-slate-200 bg-white px-2 py-2 md:hidden"
-          >
-            {navItems.map((item) => {
-              const isActive = activeView === item.id;
-              const mobileLabel =
-                item.id === 'simulator'
-                  ? 'Sim'
-                  : item.id === 'live'
-                    ? 'Live'
-                    : item.id === 'suite'
-                      ? 'Suite'
-                      : item.id === 'source'
-                        ? 'Code'
-                        : item.id === 'matrix'
-                          ? 'Lock'
-                          : 'Setup';
-              return (
+            <div className="flex shrink-0 items-center gap-2.5">
+              {cloudUser ? (
                 <button
-                  key={item.id}
                   type="button"
-                  onClick={() => setActiveView(item.id)}
-                  aria-current={isActive ? 'page' : undefined}
-                  className={`truncate rounded-md px-1 py-2 text-center text-[11px] font-medium transition-colors whitespace-nowrap ${
-                    isActive
-                      ? 'bg-emerald-800 text-white'
-                      : 'text-slate-600 hover:bg-slate-100'
-                  }`}
+                  onClick={() => setActiveView('workspace')}
+                  className="inline-flex min-h-[38px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 whitespace-nowrap transition hover:bg-slate-50"
                 >
-                  {mobileLabel}
+                  <Cloud className="h-3.5 w-3.5 text-emerald-700" />
+                  <span>{workspaceAccessToken ? 'Workspace Synced' : 'Account Synced'}</span>
                 </button>
-              );
-            })}
-          </nav>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleConnectWorkspace()}
+                  className="inline-flex min-h-[38px] items-center gap-2 rounded-xl bg-emerald-800 px-4 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition hover:bg-emerald-900"
+                >
+                  <Cloud className="h-3.5 w-3.5" />
+                  <span>Sign In</span>
+                </button>
+              )}
+            </div>
+          </div>
 
-          <main className="flex-1 p-4 sm:p-6 lg:p-8">
+          {/* Secondary Sub-Bar shown ONLY inside Android APK & Simulator Tools */}
+          {isInAndroidTools && (
+            <div className="border-t border-slate-100 bg-slate-50/90">
+              <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-2 sm:px-6 lg:px-8">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('workspace')}
+                    className="mr-2 inline-flex items-center gap-1 text-xs font-semibold text-slate-600 hover:text-slate-950"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    Workspace
+                  </button>
+                  {androidToolTabs.map((tab) => {
+                    const Icon = tab.icon;
+                    const active = activeView === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setActiveView(tab.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition ${
+                          active
+                            ? 'bg-white text-emerald-900 shadow-xs ring-1 ring-slate-200'
+                            : 'text-slate-600 hover:text-slate-950'
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDownloadProjectZip}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-slate-800"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Export Android APK Project
+                </button>
+              </div>
+            </div>
+          )}
+        </header>
+
+        <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 pb-24 sm:px-6 md:pb-10 lg:px-8">
             {activeView === 'simulator' && (
               <SimulatorWorkspace
                 brainMode={brainMode}
@@ -4092,7 +4736,79 @@ export default function App() {
                 persona={aiPersona}
                 onChangePersona={setAiPersona}
                 memories={memories}
+                workspaceAccessToken={workspaceAccessToken}
+                onConnectWorkspace={handleConnectWorkspace}
                 onLiveToolCall={handleLiveToolCall}
+              />
+            )}
+
+            {activeView === 'agent' && (
+              <AgentMissionPanel
+                assistantName={voiceProfile.assistantName}
+                workspaceConnected={Boolean(workspaceAccessToken)}
+                isRunning={agentBusy}
+                activeMission={activeAgentMission}
+                pendingConfirmation={pendingAgentConfirmation}
+                syncedRuns={syncedAgentRuns}
+                errorMessage={agentError}
+                onRunMission={handleRunAgentMission}
+                onConfirmAction={handleConfirmAgentAction}
+                onCancelConfirmation={() => setPendingAgentConfirmation(null)}
+                onSpeakText={speakFeedback}
+                onConnectWorkspace={handleConnectWorkspace}
+              />
+            )}
+
+            {activeView === 'research' && (
+              <DeepResearchPanel
+                speechLocale={speechLocale}
+                savedReports={syncedResearchReports}
+                initialTopic={pendingResearchTopic}
+                onConsumeInitialTopic={() => setPendingResearchTopic('')}
+                onReportCompleted={handleResearchCompleted}
+                onSpeakText={speakFeedback}
+              />
+            )}
+
+            {activeView === 'briefing' && (
+              <DailyBriefingPanel
+                assistantName={voiceProfile.assistantName}
+                workspaceConnected={Boolean(workspaceAccessToken)}
+                briefing={dailyBriefing}
+                briefingLoading={briefingLoading}
+                briefingError={briefingError}
+                reminders={scheduledReminders}
+                habits={habits}
+                onRefreshBriefing={handleRefreshBriefing}
+                onSpeakBriefing={speakFeedback}
+                onAddReminder={(title, mins) =>
+                  handleScheduleSpeakingReminder(title, computeReminderDueAtMs({ delayMinutes: mins }))
+                }
+                onCompleteReminder={handleCompleteScheduledReminder}
+                onCheckInHabit={(id) => {
+                  const found = habits.find((h) => h.id === id);
+                  if (found) handleCheckHabitToday(found.name);
+                }}
+                onConnectWorkspace={handleConnectWorkspace}
+              />
+            )}
+
+            {activeView === 'workspace' && (
+              <WorkspaceAndroidPanel
+                workspaceConnected={Boolean(workspaceAccessToken)}
+                workspaceLoading={workspaceLoading}
+                workspaceError={workspaceError}
+                workspaceData={workspaceData}
+                deviceCommands={syncedDeviceCommands}
+                isSignedIn={Boolean(cloudUser)}
+                onConnectWorkspace={handleConnectWorkspace}
+                onRefreshWorkspace={handleRefreshWorkspace}
+                onRequestConfirmation={(confirmation) => {
+                  setPendingAgentConfirmation(confirmation);
+                  setActiveView('agent');
+                }}
+                onQueueAndroidCommand={handleQueueAndroidCommand}
+                onOpenAndroidTools={() => setActiveView('simulator')}
               />
             )}
 
@@ -4108,7 +4824,12 @@ export default function App() {
                 cloudSyncBusy={cloudSyncBusy}
                 cloudError={cloudError}
                 onSignInGoogle={() => void handleSignInGoogle()}
-                onSignOutGoogle={() => void handleSignOutGoogle()}
+                onSignOutGoogle={() => {
+                  clearWorkspaceAccessToken();
+                  setWorkspaceAccessToken(null);
+                  setWorkspaceData(null);
+                  void handleSignOutGoogle();
+                }}
                 onPushLocalToCloud={() => void handlePushLocalToCloud()}
                 memories={memories}
                 onAddMemory={handleAddMemory}
@@ -4150,7 +4871,32 @@ export default function App() {
               />
             )}
           </main>
-        </div>
+
+        {/* Mobile Thumb-Zone Fixed Bottom Tab Bar (44px+ hitboxes, ≤15% sticky height) */}
+        <nav
+          aria-label="Mobile navigation"
+          className="fixed bottom-0 left-0 right-0 z-40 grid h-16 grid-cols-5 items-center border-t border-slate-200 bg-white/95 backdrop-blur-md md:hidden"
+        >
+          {primaryNavItems.map((item) => {
+            const Icon = item.icon;
+            const isActive =
+              activeView === item.id || (item.id === 'workspace' && isInAndroidTools);
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveView(item.id)}
+                aria-current={isActive ? 'page' : undefined}
+                className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
+                  isActive ? 'text-emerald-800' : 'text-slate-500'
+                }`}
+              >
+                <Icon className="h-5 w-5" />
+                <span>{item.mobileLabel}</span>
+              </button>
+            );
+          })}
+        </nav>
       </div>
     </div>
   );

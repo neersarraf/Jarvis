@@ -8,6 +8,8 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,10 +25,11 @@ import kotlin.math.sqrt
  *
  * Key real-device upgrades:
  *  1) 250ms pre-roll ring buffer so the "Hey..." start syllable is NEVER clipped.
- *  2) Adaptive low-floor VAD (260..2400 RMS) so normal speaking volume from 1-2m triggers reliably.
- *  3) Releases AudioRecord hardware SYNCHRONOUSLY BEFORE firing onWakeVerified() so Android's
+ *  2) Hardware NoiseSuppressor & AutomaticGainControl attached when supported by the device.
+ *  3) Adaptive low-floor VAD (260..2400 RMS) + 375ms silence window so natural speech from 1-2m
+ *     and brief pauses between "Hey" and "Jarvis" trigger reliably.
+ *  4) Releases AudioRecord hardware SYNCHRONOUSLY BEFORE firing onWakeVerified() so Android's
  *     SpeechRecognizer gets immediate, conflict-free microphone access for the user's command.
- *  4) Falls back to MediaRecorder.AudioSource.MIC if VOICE_RECOGNITION fails on OEM hardware.
  */
 class OfflineWakeSpotter(
     private val context: Context,
@@ -132,6 +135,8 @@ class OfflineWakeSpotter(
             }
 
             var audioRecord: AudioRecord? = null
+            var ns: NoiseSuppressor? = null
+            var agc: AutomaticGainControl? = null
             var verifiedTrigger: Pair<Int, Int>? = null
 
             try {
@@ -142,6 +147,13 @@ class OfflineWakeSpotter(
                 }
                 audioRecord = rec
                 activeRecord = rec
+                val sessionId = rec.audioSessionId
+                ns = runCatching {
+                    if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(sessionId) else null
+                }.getOrNull()
+                agc = runCatching {
+                    if (AutomaticGainControl.isAvailable()) AutomaticGainControl.create(sessionId) else null
+                }.getOrNull()
                 rec.startRecording()
 
                 val frame = ShortArray(frameSamples)
@@ -149,13 +161,13 @@ class OfflineWakeSpotter(
                 var preRollWrite = 0
                 var preRollFilled = false
 
-                // Accumulator for active utterance (max 2.1s = 33600 samples)
-                val maxSpeechSamples = sampleRate * 21 / 10
+                // Accumulator for active utterance (max 2.2s = 35200 samples)
+                val maxSpeechSamples = sampleRate * 22 / 10
                 val speechBuf = ShortArray(maxSpeechSamples)
                 var speechLen = 0
                 var inSpeech = false
                 var silentFrames = 0
-                var noiseFloor = 190.0
+                var noiseFloor = 160.0
                 var lastTriggerMs = 0L
 
                 while (running && currentCoroutineContext().isActive) {
@@ -176,10 +188,10 @@ class OfflineWakeSpotter(
                         sumSq += s * s
                     }
                     val rms = sqrt(sumSq / read)
-                    val rms01 = (rms / 6500.0).toFloat().coerceIn(0f, 1f)
+                    val rms01 = (rms / 5500.0).toFloat().coerceIn(0f, 1f)
                     listener.onAudioLevel(rms01)
 
-                    val speechThreshold = (noiseFloor * 2.35).coerceIn(380.0, 2600.0)
+                    val speechThreshold = (noiseFloor * 2.25).coerceIn(260.0, 2400.0)
                     if (!inSpeech) {
                         noiseFloor = noiseFloor * 0.95 + rms * 0.05
                         if (rms > speechThreshold) {
@@ -222,17 +234,17 @@ class OfflineWakeSpotter(
                             speechLen += copyCount
                         }
 
-                        if (rms < speechThreshold * 0.70) {
+                        if (rms < speechThreshold * 0.68) {
                             silentFrames++
                         } else {
                             silentFrames = 0
                         }
 
-                        // End utterance cleanly after ~225ms silence (9 frames) or buffer full
-                        val utteranceEnded = silentFrames >= 9 || speechLen >= maxSpeechSamples
+                        // End utterance cleanly after ~375ms silence (15 frames) so brief pause in "Hey ... Jarvis" isn't split
+                        val utteranceEnded = silentFrames >= 15 || speechLen >= maxSpeechSamples
                         if (utteranceEnded) {
                             inSpeech = false
-                            val minSamples = sampleRate * 40 / 100 // 0.40s minimum ("Hey Jarvis")
+                            val minSamples = sampleRate * 38 / 100 // 0.38s minimum
                             val now = System.currentTimeMillis()
                             if (speechLen >= minSamples && (now - lastTriggerMs) > 1400L) {
                                 val clip = speechBuf.copyOf(speechLen)
@@ -266,6 +278,8 @@ class OfflineWakeSpotter(
                 if (activeRecord === audioRecord) activeRecord = null
                 runCatching { audioRecord?.stop() }
                 runCatching { audioRecord?.release() }
+                runCatching { ns?.release() }
+                runCatching { agc?.release() }
             }
 
             // Fire onWakeVerified ONLY AFTER AudioRecord has been 100% stopped and released!

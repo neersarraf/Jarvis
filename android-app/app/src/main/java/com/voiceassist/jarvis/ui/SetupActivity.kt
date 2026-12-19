@@ -124,6 +124,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var liveTranslateBtn: Button
     private lateinit var wakeModeButton: Button
     private lateinit var micStatusText: TextView
+    private lateinit var micLevelBar: ProgressBar
     private lateinit var commandInput: EditText
     private lateinit var replyBadgeText: TextView
     private lateinit var replyBodyText: TextView
@@ -509,6 +510,34 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         micCard.addView(makeHeading("Speak to Jarvis (Hinglish & English)", 17f))
         micStatusText = makeSubtext("Tap the mic button and say: 'Morning briefing sunao' or 'Unread mail padho'")
         micCard.addView(micStatusText)
+
+        micLevelBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            progressTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#10B981"))
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#1E293B"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(8)
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        micCard.addView(micLevelBar)
+
+        micLevelBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            progressTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#10B981"))
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#1E293B"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(8)
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        micCard.addView(micLevelBar)
 
         micButton = Button(this).apply {
             text = "TAP TO SPEAK"
@@ -1704,6 +1733,21 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         runCatching { speechRecognizer?.cancel() }
         runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
+        updateMicLevel(0f)
+    }
+
+    private fun updateMicLevel(level01: Float) {
+        if (!::micLevelBar.isInitialized || isFinishing || isDestroyed) return
+        val pct = (level01.coerceIn(0f, 1f) * 100f).toInt()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            micLevelBar.progress = pct
+        } else {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    micLevelBar.progress = pct
+                }
+            }
+        }
     }
 
     private fun handleMicButtonClick() {
@@ -1722,12 +1766,27 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             return
         }
 
+        val hadBackgroundMic = isWakeListening || offlineWakeSpotter.isRunning() || wakeCycle != null
+        tts?.stop()
+        cloudBridge.stopPlayback()
         stopForegroundMicConsumers()
-        val profile = profileManager.load()
-        if (profile.ownerOnlyVoiceLock && voiceVerifier.isEnrolled()) {
-            verifyOwnerThenListen()
+
+        val startAction = {
+            if (!isFinishing && !isDestroyed) {
+                val profile = profileManager.load()
+                if (profile.ownerOnlyVoiceLock && voiceVerifier.isEnrolled()) {
+                    verifyOwnerThenListen()
+                } else {
+                    startSpeechRecognition(forWakeWord = false)
+                }
+            }
+        }
+        // Give Android AudioFlinger 180ms to release previous wake mic cleanly so zero ERROR_RECOGNIZER_BUSY occurs
+        if (hadBackgroundMic) {
+            updateMicButtonState(true, "Mic ready ho raha hai...")
+            mainHandler.postDelayed(startAction, 180L)
         } else {
-            startSpeechRecognition(forWakeWord = false)
+            startAction()
         }
     }
 
@@ -1777,6 +1836,10 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             isWakeListening = true
             micStatusText.text = "Hands-Free Active: Direct 'Hey $assistant' boliye (Offline Voice Match ON)"
             offlineWakeSpotter.start(uiScope, object : OfflineWakeSpotter.Listener {
+                override fun onAudioLevel(rms01: Float) {
+                    updateMicLevel(rms01)
+                }
+
                 override fun onWakeVerified(speakerPct: Int, wakePct: Int) {
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
@@ -1926,6 +1989,10 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     }
                 }
 
+                override fun onRmsChanged(level01: Float) {
+                    updateMicLevel(level01)
+                }
+
                 override fun onPartial(text: String) {
                     if (!isFinishing && !isDestroyed) {
                         micStatusText.text = "Hearing: \"$text\""
@@ -1936,6 +2003,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     if (isFinishing || isDestroyed) return
                     commandSession = null
                     isListening = false
+                    updateMicLevel(0f)
                     updateMicButtonState(false, "Command sun liya: \"$spoken\"")
                     commandInput.setText(spoken)
                     executeCommand(spoken)
@@ -1945,6 +2013,27 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     if (isFinishing || isDestroyed) return
                     commandSession = null
                     isListening = false
+                    updateMicLevel(0f)
+                    val shouldTrySystemSheet =
+                        errorCode == SpeechRecognizer.ERROR_CLIENT ||
+                            errorCode == SpeechRecognizer.ERROR_AUDIO ||
+                            errorCode == SpeechRecognizer.ERROR_SERVER ||
+                            errorCode == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                            errorCode == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                            errorCode == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                            errorCode == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                    if (shouldTrySystemSheet) {
+                        val fallbackIntent = ReliableSpeechRecognizerHelper.buildListenIntent(
+                            context = this@SetupActivity,
+                            localeTag = localeTag,
+                            forCommand = true,
+                            preferOffline = false
+                        ).apply {
+                            putExtra(RecognizerIntent.EXTRA_PROMPT, "Boliye — ${profileManager.assistantDisplayName()} sun raha hai")
+                        }
+                        launchActivitySpeechFallback(fallbackIntent)
+                        return
+                    }
                     updateMicButtonState(false, reason)
                     if (wakeWordModeEnabled) {
                         mainHandler.postDelayed({ startWakeWordStandby() }, 650L)
@@ -2177,6 +2266,10 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     }
                 }
 
+                override fun onMicLevel(level01: Float) {
+                    updateMicLevel(level01)
+                }
+
                 override fun onToolCall(name: String, args: JSONObject) {
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) {
@@ -2311,6 +2404,14 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                             micStatusText.text = "Heard: \"$text\""
                         }
                     }
+                }
+
+                override fun onMicLevel(level01: Float) {
+                    updateMicLevel(level01)
+                }
+
+                override fun onMicLevel(level01: Float) {
+                    updateMicLevel(level01)
                 }
 
                 override fun onOutputTranscript(text: String) {
@@ -2506,6 +2607,76 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     }
                 }
             }
+            "run_agent_mission" -> {
+                val goal = args.optString("goal").trim()
+                if (goal.isNotBlank()) {
+                    replyBadgeText.text = "AGENT MISSION · RUNNING"
+                    replyBodyText.text = "Planning multi-step mission: $goal"
+                    val cfg = profileManager.load()
+                    uiScope.launch {
+                        val result = cloudBridge.runAutonomousMission(
+                            baseUrl = cfg.hybridCloudUrl,
+                            goal = goal,
+                            assistantName = profileManager.assistantDisplayName(),
+                            locale = cfg.speechLocaleTag
+                        )
+                        if (result != null) {
+                            result.safeAndroidCommands.forEach { cmd -> commandEngine.execute(cmd) }
+                            result.safeReminders.forEach { (title, mins) ->
+                                val dueMs = commandEngine.vault.computeDueTimeMs(mins, null, null)
+                                commandEngine.vault.scheduleSpeakingReminder(title, dueMs)
+                            }
+                            result.safeMemories.forEach { (k, fact) ->
+                                commandEngine.vault.rememberFact(k, fact, "personal")
+                            }
+                            replyBadgeText.text = if (result.status == "awaiting_confirmation") {
+                                "AGENT · NEEDS CONFIRMATION"
+                            } else {
+                                "AGENT · COMPLETED"
+                            }
+                            replyBodyText.text = buildString {
+                                append(result.summary.ifBlank { "Mission processed." })
+                                if (result.pendingActionPreview.isNotBlank()) {
+                                    append("\n\nConfirm on Web Studio: ${result.pendingActionPreview}")
+                                }
+                            }
+                            renderAiSuiteLists()
+                        } else {
+                            replyBadgeText.text = "AGENT · OFFLINE"
+                            replyBodyText.text = "Autonomous mission cloud se connect nahi ho paya."
+                        }
+                    }
+                }
+            }
+            "start_deep_research" -> {
+                val topic = args.optString("topic").trim()
+                if (topic.isNotBlank()) {
+                    replyBadgeText.text = "DEEP RESEARCH · STARTED"
+                    replyBodyText.text = "Researching: $topic"
+                    val cfg = profileManager.load()
+                    uiScope.launch {
+                        val started = cloudBridge.startDeepResearch(
+                            baseUrl = cfg.hybridCloudUrl,
+                            topic = topic,
+                            locale = cfg.speechLocaleTag
+                        )
+                        if (started != null) {
+                            replyBadgeText.text = "DEEP RESEARCH · RUNNING"
+                            replyBodyText.text = started.message
+                        } else {
+                            replyBadgeText.text = "DEEP RESEARCH · OFFLINE"
+                            replyBodyText.text = "Deep research start nahi ho paya. Internet check karein."
+                        }
+                    }
+                }
+            }
+            "draft_workspace_action" -> {
+                val actionType = args.optString("actionType").trim()
+                val summary = args.optString("summary", args.optString("subject", actionType)).trim()
+                replyBadgeText.text = "WORKSPACE DRAFT · CONFIRMATION REQUIRED"
+                replyBodyText.text = "Draft ready ($actionType): $summary — review & confirm before sending."
+                Toast.makeText(this, "Draft prepared: confirm before sending.", Toast.LENGTH_LONG).show()
+            }
         }
         renderAiSuiteLists()
     }
@@ -2529,11 +2700,12 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             "dnd" -> if (enabled == false) "DND off karo" else "DND on karo"
             "volume" -> if (valueNumber != null) "Volume $valueNumber percent karo" else "Volume up karo"
             "brightness" -> if (valueNumber != null) "Brightness $valueNumber percent karo" else ""
-            "alarm" -> if (target.isNotBlank()) "Alarm $target set karo" else "Alarm set karo"
-            "timer" -> if (valueNumber != null) "$valueNumber minute ka timer lagao" else "5 minute ka timer lagao"
+            "alarm", "set_alarm" -> if (target.isNotBlank()) "Alarm $target set karo" else "Alarm set karo"
+            "timer", "set_timer" -> if (valueNumber != null) "$valueNumber minute ka timer lagao" else "5 minute ka timer lagao"
             "navigate" -> if (target.isNotBlank()) "$target ka rasta dikhao" else ""
             "camera" -> "Camera open karo"
-            "routine" -> if (routine.isNotBlank()) "$routine routine chalao" else "Good morning Jarvis"
+            "add_note" -> if (message.isNotBlank()) "Note likho $message" else if (target.isNotBlank()) "Note likho $target" else ""
+            "routine", "smart_routine" -> if (routine.isNotBlank()) "$routine routine chalao" else "Good morning Jarvis"
             else -> target
         }
     }
@@ -2554,6 +2726,7 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             return
         }
 
+        val hadBackgroundMic = isWakeListening || offlineWakeSpotter.isRunning() || wakeCycle != null
         stopForegroundMicConsumers()
         cloudBridge.stopPlayback()
         tts?.stop()
@@ -2563,11 +2736,16 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         micStatusText.text = "HD AI Mic OPEN (Noise-Proof 16kHz) — Boliye, chup hote hi auto-send hoga..."
 
         uiScope.launch {
+            if (hadBackgroundMic) {
+                kotlinx.coroutines.delay(180L)
+            }
             val wavBase64 = neuralAudioRecorder.recordUtteranceWavBase64(
-                maxDurationMs = 9500L,
-                silenceStopMs = 1350L
+                maxDurationMs = 10000L,
+                silenceStopMs = 1450L,
+                onRmsLevel = { lvl -> updateMicLevel(lvl) }
             )
             isNeuralMicRecording = false
+            updateMicLevel(0f)
             hdAiMicBtn.text = "HD AI MIC (Noise-Proof)"
             hdAiMicBtn.background = roundedBox("#0D9488", "#14B8A6")
 
@@ -3317,6 +3495,10 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun speak(text: String, autoListenAfter: Boolean = false, voiceStyleHint: String = "") {
+        // Release foreground wake/command mic BEFORE speaking so Jarvis never hears its own speaker output
+        if (!liveVoiceSession.isActive()) {
+            stopForegroundMicConsumers()
+        }
         val cfg = profileManager.load()
         // Keep tiny wake ack ("Yes Boss, bataiye") ultra-instant via local TTS,
         // while using Expressive Gemini 3.8 HD Neural Voice for all real conversational replies (even when auto-listening after!).
@@ -3356,6 +3538,9 @@ class SetupActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun speakLocalTts(text: String, autoListenAfter: Boolean = false) {
+        if (!liveVoiceSession.isActive()) {
+            stopForegroundMicConsumers()
+        }
         val engine = tts ?: return
         if (!ttsReady) {
             if (autoListenAfter) {

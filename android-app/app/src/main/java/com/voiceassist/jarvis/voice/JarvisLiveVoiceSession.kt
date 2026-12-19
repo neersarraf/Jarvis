@@ -22,6 +22,7 @@ import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -34,7 +35,8 @@ import kotlin.math.sqrt
  *   phone tool execution, instant barge-in interruption, and speakerphone routing.
  * - Mode 2 (/api/live-translate): Real-time speech-to-speech translator across 70+ languages
  *   with Gemini 4 Live Translate voice mirroring!
- * - Streams 16kHz Mono PCM16 mic audio with hardware AEC/NS/AGC and plays 24kHz PCM16 neural audio.
+ * - Streams 16kHz Mono PCM16 mic audio with AudioSource failover + silent-mic recovery +
+ *   hardware AEC/NS/AGC, and plays 24kHz PCM16 audio on a dedicated non-blocking playback thread.
  */
 class JarvisLiveVoiceSession(private val context: Context) {
 
@@ -66,6 +68,8 @@ class JarvisLiveVoiceSession(private val context: Context) {
     private var echoCanceler: AcousticEchoCanceler? = null
     private var gainControl: AutomaticGainControl? = null
     private var micThread: Thread? = null
+    private var playbackThread: Thread? = null
+    private val playbackQueue = LinkedBlockingQueue<ByteArray>(160)
 
     private var audioRoutingConfigured = false
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
@@ -178,7 +182,7 @@ class JarvisLiveVoiceSession(private val context: Context) {
                     "audio" -> {
                         val b64 = json.optString("data")
                         if (b64.isNotBlank()) {
-                            playPcm24k(b64)
+                            enqueuePcm24k(b64)
                         }
                     }
                     "interrupted" -> {
@@ -222,7 +226,8 @@ class JarvisLiveVoiceSession(private val context: Context) {
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 if (active.get()) {
-                    callback.onError(t.localizedMessage ?: "Live voice connection lost.")
+                    val codeHint = response?.code?.let { " (HTTP $it)" }.orEmpty()
+                    callback.onError((t.localizedMessage ?: "Live voice connection lost.") + codeHint)
                     stop()
                     callback.onClosed()
                 }
@@ -290,6 +295,8 @@ class JarvisLiveVoiceSession(private val context: Context) {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4800)
 
+        playbackQueue.clear()
+
         runCatching {
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
@@ -305,34 +312,97 @@ class JarvisLiveVoiceSession(private val context: Context) {
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build()
                 )
-                .setBufferSizeInBytes(minBuf * 2)
+                .setBufferSizeInBytes(minBuf * 3)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
             track.play()
             audioTrack = track
         }
+
+        playbackThread = thread(name = "JarvisLivePlaybackLoop", isDaemon = true) {
+            while (active.get()) {
+                val chunk = runCatching { playbackQueue.poll(120, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                val track = audioTrack ?: continue
+                runCatching {
+                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                        track.play()
+                    }
+                    track.write(chunk, 0, chunk.size)
+                }
+            }
+        }
     }
 
-    private fun playPcm24k(base64Pcm: String) {
-        val track = audioTrack ?: return
+    private fun enqueuePcm24k(base64Pcm: String) {
+        if (!active.get()) return
         runCatching {
             val bytes = Base64.decode(base64Pcm, Base64.DEFAULT)
-            if (bytes.isNotEmpty() && active.get()) {
-                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    track.play()
+            if (bytes.isNotEmpty()) {
+                if (!playbackQueue.offer(bytes)) {
+                    playbackQueue.poll()
+                    playbackQueue.offer(bytes)
                 }
-                track.write(bytes, 0, bytes.size)
             }
         }
     }
 
     private fun flushAudioTrack() {
+        playbackQueue.clear()
         val track = audioTrack ?: return
         runCatching {
             track.pause()
             track.flush()
             track.play()
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openMicAudioRecord(sampleRate: Int, bufferBytes: Int, preferredSource: Int? = null): Pair<AudioRecord, Int>? {
+        val orderedSources = buildList {
+            if (preferredSource != null) add(preferredSource)
+            add(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+            add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+            add(MediaRecorder.AudioSource.MIC)
+        }.distinct()
+
+        for (source in orderedSources) {
+            val candidate = runCatching {
+                AudioRecord(
+                    source,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferBytes
+                )
+            }.getOrNull()
+            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                return candidate to source
+            }
+            runCatching { candidate?.release() }
+        }
+        return null
+    }
+
+    private fun attachAudioEffects(sessionId: Int) {
+        releaseAudioEffects()
+        noiseSuppressor = runCatching {
+            if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(sessionId) else null
+        }.getOrNull()
+        echoCanceler = runCatching {
+            if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(sessionId) else null
+        }.getOrNull()
+        gainControl = runCatching {
+            if (AutomaticGainControl.isAvailable()) AutomaticGainControl.create(sessionId) else null
+        }.getOrNull()
+    }
+
+    private fun releaseAudioEffects() {
+        runCatching { noiseSuppressor?.release() }
+        noiseSuppressor = null
+        runCatching { echoCanceler?.release() }
+        echoCanceler = null
+        runCatching { gainControl?.release() }
+        gainControl = null
     }
 
     @SuppressLint("MissingPermission")
@@ -344,38 +414,23 @@ class JarvisLiveVoiceSession(private val context: Context) {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
 
-        val recorder = runCatching {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            )
-        }.getOrNull()
-
-        if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
-            runCatching { recorder?.release() }
+        val opened = openMicAudioRecord(sampleRate, minBuf * 2)
+        if (opened == null) {
             callback.onError("Microphone initialize nahi ho paaya.")
             stop()
             return
         }
 
+        var recorder = opened.first
+        var activeSource = opened.second
         audioRecord = recorder
-        val sessionId = recorder.audioSessionId
-        noiseSuppressor = runCatching {
-            if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(sessionId) else null
-        }.getOrNull()
-        echoCanceler = runCatching {
-            if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(sessionId) else null
-        }.getOrNull()
-        gainControl = runCatching {
-            if (AutomaticGainControl.isAvailable()) AutomaticGainControl.create(sessionId) else null
-        }.getOrNull()
+        attachAudioEffects(recorder.audioSessionId)
 
         micThread = thread(name = "JarvisLiveMicLoop", isDaemon = true) {
             val shortBuf = ShortArray(1600) // 100ms chunks at 16kHz
             val byteBuf = ByteBuffer.allocate(shortBuf.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+            var consecutiveZeroChunks = 0
+            var switchedFallbackSource = false
             runCatching { recorder.startRecording() }
 
             while (active.get()) {
@@ -388,15 +443,40 @@ class JarvisLiveVoiceSession(private val context: Context) {
                 }
 
                 var sumSq = 0.0
+                var nonZero = false
                 byteBuf.clear()
                 for (i in 0 until read) {
                     val s = shortBuf[i]
+                    if (s.toInt() != 0) nonZero = true
                     val norm = s.toDouble() / 32768.0
                     sumSq += norm * norm
                     byteBuf.putShort(s)
                 }
+
+                // Auto-recover from OEM Android bug where VOICE_COMMUNICATION streams exact zeros
+                if (!nonZero && !switchedFallbackSource && activeSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
+                    consecutiveZeroChunks++
+                    if (consecutiveZeroChunks >= 12) {
+                        switchedFallbackSource = true
+                        runCatching { recorder.stop() }
+                        runCatching { recorder.release() }
+                        val fallback = openMicAudioRecord(sampleRate, minBuf * 2, MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                        if (fallback != null) {
+                            recorder = fallback.first
+                            activeSource = fallback.second
+                            audioRecord = recorder
+                            attachAudioEffects(recorder.audioSessionId)
+                            runCatching { recorder.startRecording() }
+                            consecutiveZeroChunks = 0
+                            continue
+                        }
+                    }
+                } else if (nonZero) {
+                    consecutiveZeroChunks = 0
+                }
+
                 val rms = sqrt(sumSq / read).toFloat()
-                callback.onMicLevel((rms * 7.0f).coerceIn(0.05f, 1f))
+                callback.onMicLevel((rms * 8.5f).coerceIn(0.05f, 1f))
 
                 val b64 = Base64.encodeToString(byteBuf.array(), 0, read * 2, Base64.NO_WRAP)
                 val payload = JSONObject().apply {
@@ -419,17 +499,15 @@ class JarvisLiveVoiceSession(private val context: Context) {
     }
 
     private fun releaseAudioResources() {
+        playbackQueue.clear()
         runCatching { micThread?.interrupt() }
         micThread = null
+        runCatching { playbackThread?.interrupt() }
+        playbackThread = null
         runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
         audioRecord = null
-        runCatching { noiseSuppressor?.release() }
-        noiseSuppressor = null
-        runCatching { echoCanceler?.release() }
-        echoCanceler = null
-        runCatching { gainControl?.release() }
-        gainControl = null
+        releaseAudioEffects()
         runCatching { audioTrack?.stop() }
         runCatching { audioTrack?.release() }
         audioTrack = null

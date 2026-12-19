@@ -26,6 +26,15 @@ import {
   type AiBrainDepthMode,
   type AiPersonaMode,
 } from './src/engine/aiBrain';
+import {
+  createWorkspaceRouter,
+  listCalendarEvents,
+  listGmailMessages,
+  searchDriveFiles,
+} from './src/server/workspaceApi';
+import { createDeepResearchRouter } from './src/server/deepResearch';
+import { createAutonomousAgentRouter } from './src/server/autonomousAgent';
+import { createBriefingRouter } from './src/server/morningBriefing';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -353,6 +362,92 @@ const LIVE_VOICE_TOOLS: FunctionDeclaration[] = [
         category: { type: Type.STRING, description: 'food, transport, bills, shopping, health, other.' },
       },
       required: ['kind', 'label'],
+    },
+  },
+  {
+    name: 'check_gmail_live',
+    description:
+      'Read the user real Gmail inbox mid-call when they ask about emails, unread messages, flight bookings, OTP/bills, or mail from a specific person.',
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Optional Gmail search query (sender or keyword).' },
+        unreadOnly: { type: Type.BOOLEAN, description: 'True if user asked only for unread emails.' },
+      },
+    },
+  },
+  {
+    name: 'check_calendar_live',
+    description:
+      'Read the user real Google Calendar schedule mid-call when they ask about today meetings, upcoming events, or free slots.',
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        daysAhead: { type: Type.NUMBER, description: 'How many days ahead to check (1 for today, 7 for week).' },
+      },
+    },
+  },
+  {
+    name: 'search_drive_live',
+    description:
+      'Search the user real Google Drive files mid-call when they ask to find a document, resume, spreadsheet, or notes.',
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'File name or keyword to search in Google Drive.' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'draft_workspace_action',
+    description:
+      'Prepare a Gmail email or Google Calendar event draft for explicit user confirmation on screen. NEVER send or create without calling this confirmation tool.',
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        actionType: {
+          type: Type.STRING,
+          description: 'Either "send_gmail" or "create_calendar_event".',
+        },
+        to: { type: Type.STRING, description: 'Recipient email address (for send_gmail).' },
+        subject: { type: Type.STRING, description: 'Email subject or calendar event title.' },
+        body: { type: Type.STRING, description: 'Email body or event description.' },
+        startIso: { type: Type.STRING, description: 'ISO-8601 event start time (for create_calendar_event).' },
+        endIso: { type: Type.STRING, description: 'ISO-8601 event end time (optional).' },
+        location: { type: Type.STRING, description: 'Optional meeting location.' },
+      },
+      required: ['actionType', 'subject'],
+    },
+  },
+  {
+    name: 'run_agent_mission',
+    description:
+      'Delegate a complex multi-step workflow (combining Gmail, Calendar, Web search, Reminders, or Android routines) to the Autonomous Agent planner.',
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        goal: { type: Type.STRING, description: 'Clear description of the multi-step goal to run.' },
+      },
+      required: ['goal'],
+    },
+  },
+  {
+    name: 'start_deep_research',
+    description:
+      'Start a comprehensive multi-source web Deep Research report in the background when the user asks for an in-depth comparison, market analysis, or detailed report.',
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: { type: Type.STRING, description: 'Topic to research in depth.' },
+      },
+      required: ['topic'],
     },
   },
 ];
@@ -1571,6 +1666,12 @@ async function startServer() {
     }
   });
 
+  // Mount Autonomous Agent, Deep Research, Real Google Workspace, and Proactive Morning Briefing routers
+  app.use('/api/workspace', createWorkspaceRouter());
+  app.use('/api/research', createDeepResearchRouter(createGeminiClient));
+  app.use('/api/agent', createAutonomousAgentRouter(createGeminiClient));
+  app.use('/api/briefing', createBriefingRouter(createGeminiClient));
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1610,6 +1711,7 @@ async function startServer() {
     let isClosing = false;
     let activeAssistantName = 'Jarvis';
     let activeLocale = 'en-IN';
+    let activeWorkspaceToken: string | null = null;
 
     const sendJson = (payload: Record<string, unknown>) => {
       if (clientWs.readyState === WebSocket.OPEN) {
@@ -1668,17 +1770,25 @@ async function startServer() {
         const rawThink = sanitizeString(msg.thinkingLevel, 16).toLowerCase();
         const proactiveMode = Boolean(msg.proactiveMode);
         const memoriesText = sanitizeString(msg.memoriesSummary, 1600);
+        activeWorkspaceToken =
+          typeof msg.workspaceToken === 'string' && msg.workspaceToken.trim().length > 10
+            ? msg.workspaceToken.trim()
+            : null;
 
         const liveSystemInstruction = [
-          `You are ${assistantName}, a super-intelligent, ultra-warm, lifelike ${gender} personal voice companion in a LIVE real-time voice call with the user (locale: ${locale}).`,
+          `You are ${assistantName}, a super-intelligent, ultra-warm, lifelike ${gender} personal AI Agent & voice companion in a LIVE real-time voice call with the user (locale: ${locale}).`,
           resolvePersonaInstruction(persona),
           'LIVE CALL STYLE:',
           '- Speak naturally like a close human friend and genius assistant on a real phone call! Match the user language effortlessly: warm conversational Hinglish if they speak Hindi/Hinglish, crisp natural English if they speak English.',
           '- Keep replies lively, concise, and conversational (1 to 3 short spoken sentences per turn unless they ask for a detailed explanation) so back-and-forth talk feels instant and real.',
-          `- Greet them warmly on the very first turn (e.g. "${greetingPrefix}, main live hoon — boliye kya chal raha hai?").`,
+          `- Greet them warmly on the very first turn (e.g. "${greetingPrefix}, main live hoon — boliye kya karna hai?").`,
           '- If the user turns on their camera OR shares their screen, watch what they show you and explain clearly.',
-          '- Whenever the user asks about live/current facts (today weather, news, cricket/IPL score, gold/stock/petrol rate, train/flight info), call `search_web_live` immediately so you answer with real live Google Search data!',
-          '- Whenever the user asks you to do something on their phone (torch, DND, alarm, timer, call, WhatsApp, open app, play music, routine), save a personal memory, set a speaking reminder, or log an expense/habit, call the appropriate tool immediately while confirming naturally in voice!',
+          '- LIVE INTERNET & WORKSPACE TOOLS:',
+          '  * For current weather, news, cricket scores, prices, or live facts -> call `search_web_live`.',
+          '  * For checking real emails -> call `check_gmail_live`. For today schedule/meetings -> call `check_calendar_live`. For Drive documents -> call `search_drive_live`.',
+          '  * If the user wants to SEND an email or CREATE a calendar event -> NEVER pretend it is already sent; call `draft_workspace_action` so the user can review and confirm on screen!',
+          '  * For multi-step goals combining multiple tools -> call `run_agent_mission`. For deep detailed web reports -> call `start_deep_research`.',
+          '  * For smartphone actions (torch, DND, alarm, timer, call, WhatsApp, open app, play music, routine), memories, reminders, or expenses -> call the matching tool immediately.',
           memoriesText ? `Known Personal Memories about the User:\n${memoriesText}` : '',
         ]
           .filter(Boolean)
@@ -1827,6 +1937,106 @@ async function startServer() {
                           }
                         }
                       })();
+                    } else if (
+                      call.name === 'check_gmail_live' ||
+                      call.name === 'check_calendar_live' ||
+                      call.name === 'search_drive_live'
+                    ) {
+                      const callArgs = (call.args && typeof call.args === 'object'
+                        ? call.args
+                        : {}) as Record<string, unknown>;
+                      sendJson({
+                        type: 'tool_call',
+                        id: call.id,
+                        name: call.name,
+                        args: callArgs,
+                      });
+                      void (async () => {
+                        if (!activeWorkspaceToken) {
+                          if (!isClosing && liveSession === sessionRef) {
+                            sessionRef.sendToolResponse({
+                              functionResponses: [
+                                {
+                                  id: call.id,
+                                  name: call.name,
+                                  response: {
+                                    ok: false,
+                                    error:
+                                      'Google Workspace is not connected yet. Tell the user to tap Connect Google Workspace on screen.',
+                                  },
+                                },
+                              ],
+                            });
+                          }
+                          return;
+                        }
+                        try {
+                          let data: unknown;
+                          if (call.name === 'check_gmail_live') {
+                            const emails = await listGmailMessages(activeWorkspaceToken, {
+                              query: sanitizeString(callArgs.query, 140),
+                              unreadOnly: Boolean(callArgs.unreadOnly),
+                              maxResults: 6,
+                            });
+                            data = { ok: true, count: emails.length, emails };
+                          } else if (call.name === 'check_calendar_live') {
+                            const days = Math.max(
+                              1,
+                              Math.min(14, Number(callArgs.daysAhead ?? 2) || 2)
+                            );
+                            const start = new Date();
+                            start.setHours(0, 0, 0, 0);
+                            const end = new Date(start.getTime() + days * 24 * 60 * 60 * 1000);
+                            const events = await listCalendarEvents(activeWorkspaceToken, {
+                              timeMin: start.toISOString(),
+                              timeMax: end.toISOString(),
+                              maxResults: 8,
+                            });
+                            data = { ok: true, count: events.length, events };
+                          } else {
+                            const files = await searchDriveFiles(activeWorkspaceToken, {
+                              query: sanitizeString(callArgs.query, 140),
+                              maxResults: 6,
+                            });
+                            data = { ok: true, count: files.length, files };
+                          }
+
+                          sendJson({
+                            type: 'workspace_tool_result',
+                            name: call.name,
+                            data,
+                          });
+                          if (!isClosing && liveSession === sessionRef) {
+                            sessionRef.sendToolResponse({
+                              functionResponses: [
+                                {
+                                  id: call.id,
+                                  name: call.name,
+                                  response: data as Record<string, unknown>,
+                                },
+                              ],
+                            });
+                          }
+                        } catch (err) {
+                          if (!isClosing && liveSession === sessionRef) {
+                            sessionRef.sendToolResponse({
+                              functionResponses: [
+                                {
+                                  id: call.id,
+                                  name: call.name,
+                                  response: {
+                                    ok: false,
+                                    error:
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Workspace tool lookup failed.',
+                                  },
+                                },
+                              ],
+                            });
+                          }
+                        }
+                      })();
                     } else {
                       sendJson({
                         type: 'tool_call',
@@ -1840,7 +2050,10 @@ async function startServer() {
                         response: {
                           ok: true,
                           executed: true,
-                          note: 'Dispatched to user device immediately.',
+                          note:
+                            call.name === 'draft_workspace_action'
+                              ? 'Draft opened on user screen for explicit confirmation.'
+                              : 'Dispatched to Jarvis workspace and paired device.',
                         },
                       });
                     }
@@ -1930,7 +2143,16 @@ async function startServer() {
         return;
       }
 
+      if (type === 'workspace_token') {
+        activeWorkspaceToken =
+          typeof msg.workspaceToken === 'string' && msg.workspaceToken.trim().length > 10
+            ? msg.workspaceToken.trim()
+            : null;
+        return;
+      }
+
       if (type === 'stop') {
+        activeWorkspaceToken = null;
         closeLiveSession();
         sendJson({ type: 'closed' });
       }

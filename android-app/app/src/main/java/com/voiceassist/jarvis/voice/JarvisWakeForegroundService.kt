@@ -563,6 +563,8 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun speakBackground(text: String, listenAfter: Boolean, voiceStyleHint: String = "") {
+        // Release microphone cleanly before speaking so Jarvis NEVER listens to its own speaker output
+        stopAllMicConsumers()
         val cfg = profileManager.load()
         val uttId = if (listenAfter) UTT_LISTEN_COMMAND else UTT_NORMAL
         // Keep tiny wake ack ("Yes Boss, bataiye") ultra-instant via local TTS,
@@ -589,6 +591,7 @@ class JarvisWakeForegroundService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun speakLocalTts(text: String, uttId: String) {
+        stopAllMicConsumers()
         val engine = tts
         if (ttsReady && engine != null) {
             profileManager.applyToTts(engine)

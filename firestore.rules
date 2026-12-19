@@ -226,6 +226,124 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidAgentRun(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'goal',
+          'status',
+          'stepCount',
+          'summary',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'goal',
+          'status',
+          'stepCount',
+          'summary',
+          'spokenReply',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string &&
+        data.ownerId == userId &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.goal is string &&
+        data.goal.size() >= 1 &&
+        data.goal.size() <= 500 &&
+        data.status in ['completed', 'awaiting_confirmation', 'cancelled', 'failed'] &&
+        data.stepCount is int &&
+        data.stepCount >= 0 &&
+        data.stepCount <= 20 &&
+        data.summary is string &&
+        data.summary.size() >= 1 &&
+        data.summary.size() <= 1200 &&
+        (!('spokenReply' in data) || (data.spokenReply is string && data.spokenReply.size() <= 600)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidResearchReport(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'topic',
+          'status',
+          'executiveSummary',
+          'reportMarkdown',
+          'citationCount',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'topic',
+          'status',
+          'executiveSummary',
+          'reportMarkdown',
+          'citationCount',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string &&
+        data.ownerId == userId &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.topic is string &&
+        data.topic.size() >= 1 &&
+        data.topic.size() <= 500 &&
+        data.status in ['completed', 'failed'] &&
+        data.executiveSummary is string &&
+        data.executiveSummary.size() >= 1 &&
+        data.executiveSummary.size() <= 1200 &&
+        data.reportMarkdown is string &&
+        data.reportMarkdown.size() >= 1 &&
+        data.reportMarkdown.size() <= 30000 &&
+        data.citationCount is int &&
+        data.citationCount >= 0 &&
+        data.citationCount <= 50 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDeviceCommand(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'commandText',
+          'actionType',
+          'status',
+          'source',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'commandText',
+          'actionType',
+          'target',
+          'status',
+          'source',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string &&
+        data.ownerId == userId &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.commandText is string &&
+        data.commandText.size() >= 1 &&
+        data.commandText.size() <= 240 &&
+        data.actionType is string &&
+        data.actionType.size() >= 1 &&
+        data.actionType.size() <= 48 &&
+        (!('target' in data) || (data.target is string && data.target.size() <= 120)) &&
+        data.status in ['pending', 'executed', 'cancelled', 'failed'] &&
+        data.source in ['web', 'live_call', 'agent'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // ==================== STRICT OWNER-ISOLATED USER COLLECTIONS ====================
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
@@ -352,6 +470,65 @@ service cloud.firestore {
             'updatedAt'
           ]);
         allow delete: if isOwner(userId) && isValidId(noteId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /agentRuns/{runId} {
+        allow get: if isOwner(userId) && isValidId(runId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(runId) &&
+          isValidAgentRun(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) &&
+          isValidId(runId) &&
+          isValidAgentRun(incoming(), userId) &&
+          existing().status == 'awaiting_confirmation' &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status',
+            'summary',
+            'spokenReply',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(runId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /researchReports/{reportId} {
+        allow get: if isOwner(userId) && isValidId(reportId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(reportId) &&
+          isValidResearchReport(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(reportId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /deviceCommands/{commandId} {
+        allow get: if isOwner(userId) && isValidId(commandId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(commandId) &&
+          isValidDeviceCommand(incoming(), userId) &&
+          incoming().status == 'pending' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) &&
+          isValidId(commandId) &&
+          isValidDeviceCommand(incoming(), userId) &&
+          existing().status == 'pending' &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(commandId) && existing().ownerId == request.auth.uid;
       }
     }
   }

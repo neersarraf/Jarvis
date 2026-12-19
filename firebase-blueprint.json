@@ -216,6 +216,137 @@
         }
       },
       "required": ["ownerId", "content", "category", "completed", "createdAt", "updatedAt"]
+    },
+    "AgentRun": {
+      "title": "AgentRun",
+      "description": "A synced autonomous multi-step agent mission run.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "goal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["completed", "awaiting_confirmation", "cancelled", "failed"]
+        },
+        "stepCount": {
+          "type": "integer"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1200
+        },
+        "spokenReply": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "goal", "status", "stepCount", "summary", "createdAt", "updatedAt"]
+    },
+    "ResearchReport": {
+      "title": "ResearchReport",
+      "description": "A saved Deep Research cited web report synced across devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "topic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["completed", "failed"]
+        },
+        "executiveSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1200
+        },
+        "reportMarkdown": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30000
+        },
+        "citationCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "topic", "status", "executiveSummary", "reportMarkdown", "citationCount", "createdAt", "updatedAt"]
+    },
+    "DeviceCommand": {
+      "title": "DeviceCommand",
+      "description": "A verified cross-device voice command queued from Web or Live Call for the paired Android APK.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "commandText": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "actionType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "target": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "executed", "cancelled", "failed"]
+        },
+        "source": {
+          "type": "string",
+          "enum": ["web", "live_call", "agent"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "commandText", "actionType", "status", "source", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -242,6 +373,18 @@
     "/users/{userId}/notes/{noteId}": {
       "schema": { "$ref": "#/entities/NoteEntry" },
       "description": "Synced notes, shopping list items, and to-dos owned strictly by userId."
+    },
+    "/users/{userId}/agentRuns/{runId}": {
+      "schema": { "$ref": "#/entities/AgentRun" },
+      "description": "Autonomous agent execution history owned strictly by userId."
+    },
+    "/users/{userId}/researchReports/{reportId}": {
+      "schema": { "$ref": "#/entities/ResearchReport" },
+      "description": "Saved Deep Research reports owned strictly by userId."
+    },
+    "/users/{userId}/deviceCommands/{commandId}": {
+      "schema": { "$ref": "#/entities/DeviceCommand" },
+      "description": "Cross-device Android phone command queue owned strictly by userId."
     }
   }
 }
